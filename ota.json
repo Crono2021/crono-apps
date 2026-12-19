@@ -1,9 +1,9 @@
 {
-  "versionCode": 70,
-  "versionName": "1.5.0",
-  "apkUrl": "https://cineflixapp.duckdns.org/cineflix.apk",
-  "sha256": "8738847cd6d1d35dac6f7ec986569cdd9140b0e1b02804b2e9882ff588129afc",
-  "changelog": "• 📺 Nueva TV en Directo 24/7: 77 canales sincronizados, zapping CH+/CH-, Mini-TV, botón Ficha y El Peliculón del Sábado\n• 🎞 Continuidad en directo: transición inteligente en créditos con avance y precarga sin esperas\n• ✨ Nuevo X-Ray en pausa: consulta reparto, dirección y su filmografía disponible al instante\n• 👤 Perfiles independientes con PIN y Modo Infantil, Pendientes, Sagas y Pasaporte Cinéfilo\n• 🧹 Autolimpieza inteligente: la caché de vídeo ya no ocupa espacio tras reproducir",
-  "mandatory": false,
-  "minVersionCode": 1
+    "versionCode":  75,
+    "versionName":  "1.5.1",
+    "apkUrl":  "https://cineflixapp.duckdns.org/cineflix.apk",
+    "sha256":  "2440872350ebd9a823ae90d145bb0d445202e0110aa1b260e12ff36365f8f6ff",
+    "changelog":  "• 🎬 Soporte automático de vídeos 10-bit: ahora se reproducen sin problemas en móviles donde antes fallaban, manteniendo máxima fluidez en 4K\n• 🔄 Reconexión automática al volver a la app: si dejas Cineflix minimizada o cambias entre Wi-Fi y datos, reconecta sola con el bot sin tener que cerrarla\n• 🛡️ Corrección de cierres inesperados y mayor compatibilidad: arreglado un fallo crítico de Telegram al arrancar, corregida la pantalla negra en TV en Directo y mejorada la compatibilidad con Fire Stick y TV Box antiguos\n• ⚡ App un 30% más ligera y limpieza Zero-Disk mejorada: ocupa 14 MB menos y libera automáticamente la caché también en Cast, Mini-TV y Modo Cine\n• ⏪ Mejoras en el reproductor: nuevos iconos de retroceso/avance de 10 segundos y navegación más cómoda con el mando de TV",
+    "mandatory":  false,
+    "minVersionCode":  1
 }
