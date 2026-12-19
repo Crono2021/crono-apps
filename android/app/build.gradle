@@ -1,7 +1,5 @@
 apply plugin: 'com.android.application'
 apply plugin: 'kotlin-android'
-apply plugin: 'kotlin-kapt'
-apply plugin: 'org.jetbrains.kotlin.plugin.compose'
 
 android {
     namespace "com.cineflix.android"
@@ -10,8 +8,8 @@ android {
         applicationId "com.cineflix.android"
         minSdkVersion 21
         targetSdkVersion 34
-        versionCode 70
-        versionName "1.5.0"
+        versionCode 75
+        versionName "1.5.1"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         ndk {
             abiFilters 'armeabi-v7a', 'arm64-v8a'
@@ -44,9 +42,6 @@ android {
     testOptions {
         unitTests.returnDefaultValues = true
     }
-    buildFeatures {
-        compose true
-    }
     compileOptions {
         coreLibraryDesugaringEnabled true
         sourceCompatibility JavaVersion.VERSION_17
@@ -74,35 +69,17 @@ android {
 
 dependencies {
     testImplementation 'junit:junit:4.13.2'
+    testImplementation "org.json:json:20231013"
     coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.0.4'
     implementation fileTree(include: ['*.jar'], dir: 'libs')
 
     // AndroidX core
     implementation "androidx.core:core-ktx:1.12.0"
     implementation "androidx.appcompat:appcompat:1.6.1"
-    implementation "androidx.activity:activity-compose:1.8.2"
-    implementation "androidx.core:core-splashscreen:1.0.1"
+    implementation "androidx.activity:activity-ktx:1.8.2"
     implementation "androidx.webkit:webkit:1.9.0"
-    implementation "com.google.android.material:material:1.11.0"
 
-    // Jetpack Compose BOM
-    def composeBom = platform("androidx.compose:compose-bom:2024.02.00")
-    implementation composeBom
-    implementation "androidx.compose.ui:ui"
-    implementation "androidx.compose.ui:ui-tooling-preview"
-    implementation "androidx.compose.material3:material3"
-    implementation "androidx.compose.material:material-icons-extended"
-    implementation "androidx.compose.foundation:foundation"
-    implementation "androidx.compose.animation:animation"
-    debugImplementation "androidx.compose.ui:ui-tooling"
-    debugImplementation "androidx.compose.ui:ui-test-manifest"
-
-    // Navigation Compose
-    implementation "androidx.navigation:navigation-compose:2.7.6"
-
-    // ViewModel + Lifecycle
-    implementation "androidx.lifecycle:lifecycle-viewmodel-compose:2.7.0"
-    implementation "androidx.lifecycle:lifecycle-runtime-compose:2.7.0"
+    // Lifecycle
     implementation "androidx.lifecycle:lifecycle-runtime-ktx:2.7.0"
 
     // Coroutines
@@ -112,34 +89,17 @@ dependencies {
     // Kotlin stdlib
     implementation "org.jetbrains.kotlin:kotlin-stdlib:1.9.22"
 
-    // Coil (image loading)
-    implementation "io.coil-kt:coil-compose:2.5.0"
-
     // ExoPlayer (Media3 1.7.1)
     implementation "androidx.media3:media3-exoplayer:1.7.1"
     implementation "androidx.media3:media3-ui:1.7.1"
-    
-    // NextLib — Full FFmpeg (libavcodec, libavformat, libswscale) integrated with ExoPlayer
-    // Provides NextRenderersFactory with software video+audio decoders for ALL codecs:
-    // Video: HEVC/H.265, AV1, VP9, MPEG-2, etc. (software fallback when hardware fails)
-    // Audio: DTS, AC3, EAC-3, TrueHD, Vorbis, FLAC, Opus, AAC, MP3
+
+    // NextLib — FFmpeg audio decoders integrated with ExoPlayer
     implementation "io.github.anilbeesetti:nextlib-media3ext:1.7.1-0.9.0"
-    implementation "io.github.anilbeesetti:nextlib-mediainfo:1.7.1-0.9.0"
 
-
-    // HTTP (for GitHub catalog + TMDB â€” NOT for streaming)
+    // HTTP (for OTA, DLNA, and legacy TLS)
     implementation "com.squareup.okhttp3:okhttp:4.12.0"
 
-    // JSON
-    implementation "org.json:json:20231013"
-
-    // DataStore (for persistent auth state)
-    implementation "androidx.datastore:datastore-preferences:1.0.0"
-
-    // NanoHTTPD â€” local HTTP proxy for ExoPlayer streaming (same as original app)
-    implementation "org.nanohttpd:nanohttpd:2.3.1"
-
-    // Google Cast (Chromecast) â€” uses Default Media Receiver (no registration needed)
+    // Google Cast (Chromecast) — uses Default Media Receiver
     implementation "com.google.android.gms:play-services-cast-framework:21.4.0"
     implementation "androidx.mediarouter:mediarouter:1.6.0"
 }

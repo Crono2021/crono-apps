@@ -108,13 +108,10 @@ class CastPlaybackService : Service(), CastSessionCoordinator.StateObserver {
                 }
             }
         }
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     private fun stopSafely() {
-        try {
-            promoteToForeground(CastSessionCoordinator.getSnapshot())
-        } catch (_: Throwable) {}
         stopForegroundCompat()
         try {
             stopSelf()
@@ -165,10 +162,12 @@ class CastPlaybackService : Service(), CastSessionCoordinator.StateObserver {
                 startForeground(NOTIFICATION_ID, notification)
             }
         } catch (e: Throwable) {
-            Log.w(TAG, "startForeground fallback: ${e.message}")
-            try {
-                startForeground(NOTIFICATION_ID, notification)
-            } catch (_: Throwable) {}
+            Log.w(TAG, "startForeground failed: ${e.message}")
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                try {
+                    startForeground(NOTIFICATION_ID, notification)
+                } catch (_: Throwable) {}
+            }
         }
     }
 

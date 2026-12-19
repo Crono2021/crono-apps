@@ -39,13 +39,15 @@ class OtaUpdateManager(private val activity: ComponentActivity) {
     /** Thrown when the downloaded APK exceeds [MAX_APK_SIZE]. */
     private class ApkTooLargeException : Exception("APK exceeds maximum allowed size")
 
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
-        .readTimeout(60, java.util.concurrent.TimeUnit.SECONDS)
-        .writeTimeout(60, java.util.concurrent.TimeUnit.SECONDS)
-        .followRedirects(true)
-        .followSslRedirects(true)
-        .build()
+    private val client = com.cineflix.android.util.LegacyTlsSupport.applyToOkHttpBuilder(
+        OkHttpClient.Builder()
+            .connectTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(60, java.util.concurrent.TimeUnit.SECONDS)
+            .writeTimeout(60, java.util.concurrent.TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true),
+        activity
+    ).build()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val prefs = activity.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
@@ -120,12 +122,13 @@ class OtaUpdateManager(private val activity: ComponentActivity) {
 
             Log.i(TAG, "OTA: localCode=$localVersionCode ($localVersionName), remoteCode=$remoteVersionCode ($remoteVersionName)")
 
-            // ¿Hay actualización?
-            // Si el código de versión remoto es <= al local, o si el versionName es exactamente el mismo, la app ya está al día
-            if (remoteVersionCode <= localVersionCode || (remoteVersionName.isNotBlank() && remoteVersionName == localVersionName)) {
+            // ¿Hay actualización? Comparar por versionCode para soportar hotfixes con el mismo versionName
+            if (remoteVersionCode <= localVersionCode) {
                 runCatching {
-                    val staleApk = File(activity.cacheDir, "cineflix_update.apk")
+                    val staleApk = resolveUpdateApkFile()
                     if (staleApk.exists()) staleApk.delete()
+                    val internalStale = File(activity.cacheDir, "cineflix_update.apk")
+                    if (internalStale.exists()) internalStale.delete()
                 }
                 Log.d(TAG, "App is up to date")
                 return
@@ -197,7 +200,7 @@ class OtaUpdateManager(private val activity: ComponentActivity) {
                     Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                     Uri.parse("package:${activity.packageName}")
                 )
-                activity.startActivity(intent)
+                runCatching { activity.startActivity(intent) }
                 return
             }
         }
@@ -212,7 +215,7 @@ class OtaUpdateManager(private val activity: ComponentActivity) {
             .show()
 
         activity.lifecycleScope.launch(Dispatchers.IO) {
-            val apkFile = File(activity.cacheDir, "cineflix_update.apk")
+            val apkFile = resolveUpdateApkFile()
 
             try {
                 // Borrar APK anterior si existe
@@ -285,8 +288,8 @@ class OtaUpdateManager(private val activity: ComponentActivity) {
                     Log.i(TAG, "APK verified: ${apkFile.length()} bytes, SHA-256 OK")
 
                     mainHandler.post {
-                        progressDialog.dismiss()
                         if (!activity.isFinishing && !activity.isDestroyed) {
+                            runCatching { if (progressDialog.isShowing) progressDialog.dismiss() }
                             installApk(apkFile)
                         }
                     }
@@ -302,10 +305,19 @@ class OtaUpdateManager(private val activity: ComponentActivity) {
         }
     }
 
+    private fun resolveUpdateApkFile(): File {
+        val dir = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {
+            activity.externalCacheDir ?: activity.cacheDir
+        } else {
+            activity.cacheDir
+        }
+        return File(dir, "cineflix_update.apk")
+    }
+
     private fun showError(dialog: AlertDialog, message: String) {
         mainHandler.post {
-            dialog.dismiss()
             if (!activity.isFinishing && !activity.isDestroyed) {
+                runCatching { if (dialog.isShowing) dialog.dismiss() }
                 Toast.makeText(activity, message, Toast.LENGTH_LONG).show()
             }
         }
@@ -328,21 +340,26 @@ class OtaUpdateManager(private val activity: ComponentActivity) {
             }
 
             intent.setDataAndType(uri, "application/vnd.android.package-archive")
-            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            intent.addFlags(Intent.FLAG_GRANT_PREFIX_URI_PERMISSION)
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
 
-            // Otorgar permisos de lectura a los paquetes del sistema que manejan la instalación
-            val resInfoList = activity.packageManager.queryIntentActivities(
-                intent,
-                android.content.pm.PackageManager.MATCH_DEFAULT_ONLY
-            )
-            for (resolveInfo in resInfoList) {
-                activity.grantUriPermission(
-                    resolveInfo.activityInfo.packageName,
-                    uri,
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                intent.addFlags(Intent.FLAG_GRANT_PREFIX_URI_PERMISSION)
+
+                // Otorgar permisos de lectura a los paquetes del sistema que manejan la instalación
+                val resInfoList = activity.packageManager.queryIntentActivities(
+                    intent,
+                    android.content.pm.PackageManager.MATCH_DEFAULT_ONLY
                 )
+                for (resolveInfo in resInfoList) {
+                    runCatching {
+                        activity.grantUriPermission(
+                            resolveInfo.activityInfo.packageName,
+                            uri,
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        )
+                    }
+                }
             }
 
             activity.startActivity(intent)

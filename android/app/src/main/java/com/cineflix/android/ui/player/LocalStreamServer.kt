@@ -36,10 +36,18 @@ import kotlin.math.min
  *     in-place Matroska EBML `<Tracks>` patching so Audio & Subtitle selection from the phone controls
  *     what the Smart TV plays with 0 byte-size change.
  */
-class LocalStreamServer(
-    private val engine: TelegramEngine,
-    private val localPrefetchBufferBytes: Long = DEFAULT_LOCAL_PREFETCH_BUFFER_BYTES
+class LocalStreamServer internal constructor(
+    private val engine: TelegramEngine?,
+    private val localPrefetchBufferBytes: Long = DEFAULT_LOCAL_PREFETCH_BUFFER_BYTES,
+    private val customRangeReader: ((fileId: Int, offset: Long, count: Long, fileSizeHint: Long, isCancelled: (() -> Boolean)?) -> ByteArray?)? = null,
+    private val customSlotReleaser: ((fileId: Int) -> Unit)? = null,
+    private val customCacheBudgetProvider: (() -> Pair<Long, Long>)? = null
 ) {
+
+    constructor(
+        engine: TelegramEngine,
+        localPrefetchBufferBytes: Long = DEFAULT_LOCAL_PREFETCH_BUFFER_BYTES
+    ) : this(engine, localPrefetchBufferBytes, null, null, null)
 
     data class ContainerSpec(
         val extension: String,
@@ -64,17 +72,115 @@ class LocalStreamServer(
         private const val PROBE_CHUNK_SIZE = 256L * 1024L        // 256 KB for instant header / probe reads
         private const val FIRST_CHUNK_SIZE = 512L * 1024L        // 512 KB for instant initial video frame
         private const val SECOND_CHUNK_SIZE = 1024L * 1024L      // 1 MB fast second chunk after initial frame
-        private const val STREAM_CHUNK_SIZE = 2097152L           // 2 MB warm-up & local loopback steady chunk
-        private const val STEADY_PREFETCH_CHUNK_SIZE = 4L * 1024L * 1024L // 4 MB steady-state TDLib read-ahead for Wi-Fi Cast/DLNA
-        private const val DEFAULT_LOCAL_PREFETCH_BUFFER_BYTES = 4L * 1024L * 1024L // 4 MB local double-buffer (ExoPlayer already buffers on loopback)
+        private const val STREAM_CHUNK_SIZE = 2097152L           // 2 MB warm-up step
+        private const val STEADY_PREFETCH_CHUNK_SIZE = 4L * 1024L * 1024L // 4 MB universal steady-state read-ahead chunk
+        private const val DEFAULT_LOCAL_PREFETCH_BUFFER_BYTES = 4L * 1024L * 1024L // 4 MB base local double-buffer
         private const val MAX_PREFETCH_BUFFER_BYTES = 16L * 1024L * 1024L // 16 MB RAM read-ahead queue (~14s of 1080p video for Chromecast/DLNA)
         private const val SOCKET_WRITE_SLICE_BYTES = 256 * 1024  // 256 KB sub-slices for smooth non-bursty TCP streaming
         private const val ALIGNMENT = 131072L                   // 128 KB (TDLib MTProto block alignment)
         private const val STORAGE_SAMPLE_BYTES = 8L * 1024L * 1024L
-        private const val PARALLEL_PROBE_MAX_BYTES = 4L * 1024L * 1024L // <= 4 MB tail/index probes run in parallel
+        private const val PARALLEL_PROBE_MAX_BYTES = 16L * 1024L * 1024L // <= 16 MB tail/moov/Cues probes run in parallel without killing stream socket
+        private const val NON_EOF_BOUNDED_PROBE_MAX_BYTES = 4L * 1024L * 1024L // <= 4 MB non-EOF bounded probes (e.g. header / index sniff)
+        private const val MAX_PINNED_TAIL_SLICE_BYTES = 8L * 1024L * 1024L // <= 8 MB tail moov/Cues pinned in RAM
         private const val MAX_MATROSKA_HEADER_INSPECT_BYTES = 1024L * 1024L // 1 MB max EBML Tracks scan
         const val GOOGLE_CAST_SUBTITLE_SLOT_COUNT = 24
         const val VIRTUAL_LIVE_TS_SIZE_BYTES = LiveTranscodeManager.MAX_SAFE_32BIT_TS_SIZE_BYTES // 11,422,784 * 188 bytes (< INT32_MAX)
+
+        internal fun isSuffixRangeHeader(rangeHeader: String?): Boolean {
+            if (rangeHeader.isNullOrBlank()) return false
+            if (!rangeHeader.startsWith("bytes=", ignoreCase = true)) return false
+            return rangeHeader.substringAfter("=").trim().substringBefore(",").startsWith("-")
+        }
+
+        internal fun isOpenEndedRangeHeader(rangeHeader: String?): Boolean {
+            if (rangeHeader.isNullOrBlank()) return false
+            if (!rangeHeader.startsWith("bytes=", ignoreCase = true)) return false
+            val firstRange = rangeHeader.substringAfter("=").trim().substringBefore(",")
+            val dashIdx = firstRange.indexOf('-')
+            if (dashIdx <= 0) return false
+            return firstRange.substring(dashIdx + 1).trim().isEmpty()
+        }
+
+        /**
+         * Universal double-buffer sizing across ALL single-part and multipart videos regardless of file size:
+         *  - Remote Wi-Fi Cast / DLNA: up to 16 MB (`MAX_PREFETCH_BUFFER_BYTES`)
+         *  - Local loopback on `>= 2 GB` RAM devices (`localPrefetchBufferBytes >= 4 MB`): 8 MB (`2 x 4 MB`)
+         *  - Local loopback on `<= 1.65 GB` RAM TVs (`localPrefetchBufferBytes == 2 MB`): 4 MB (`2 x 2 MB`)
+         * Always capped to [remainingStreamBytes] so tiny clips never reserve more capacity than needed.
+         */
+        internal fun computeEffectivePrefetchBufferBytes(
+            isRemoteCastRoute: Boolean,
+            localPrefetchBufferBytes: Long,
+            remainingStreamBytes: Long = Long.MAX_VALUE
+        ): Long {
+            if (remainingStreamBytes <= 0L) return 0L
+            val targetCap = when {
+                isRemoteCastRoute -> MAX_PREFETCH_BUFFER_BYTES
+                localPrefetchBufferBytes >= 4L * 1024L * 1024L ->
+                    maxOf(localPrefetchBufferBytes, 8L * 1024L * 1024L).coerceAtMost(MAX_PREFETCH_BUFFER_BYTES)
+                else ->
+                    maxOf(localPrefetchBufferBytes, 4L * 1024L * 1024L).coerceAtMost(MAX_PREFETCH_BUFFER_BYTES)
+            }
+            return minOf(targetCap, remainingStreamBytes)
+        }
+
+        /**
+         * Universal fast chunk ramp (`1 MB -> 2 MB -> 4 MB`) for local playback (after the synchronous
+         * `512 KB` initial frame) and `4 MB` steady chunks for remote Cast/DLNA, strictly bounded by
+         * [remainingBytes] (`requestedEnd - prefetchPos + 1`) so short videos never over-download.
+         */
+        internal fun computePrefetchChunkTarget(
+            isRemoteCastRoute: Boolean,
+            prefetchStep: Int,
+            remainingBytes: Long,
+            cacheReadAheadBytes: Long = -1L,
+            cacheLimitBytes: Long = -1L
+        ): Long {
+            if (remainingBytes <= 0L) return 0L
+            var rawTarget = when {
+                isRemoteCastRoute -> STEADY_PREFETCH_CHUNK_SIZE
+                prefetchStep <= 0 -> SECOND_CHUNK_SIZE
+                prefetchStep == 1 -> STREAM_CHUNK_SIZE
+                else -> STEADY_PREFETCH_CHUNK_SIZE
+            }
+            if (cacheLimitBytes in 1L until (48L * 1024L * 1024L)) {
+                val lowDiskSteadyCap = if (cacheReadAheadBytes >= FIRST_CHUNK_SIZE) {
+                    com.cineflix.android.BoundedVideoCache.alignDownToTdlibChunk((cacheReadAheadBytes * 2L) / 3L)
+                        .coerceAtLeast(FIRST_CHUNK_SIZE)
+                } else {
+                    com.cineflix.android.BoundedVideoCache.alignDownToTdlibChunk(cacheLimitBytes / 2L)
+                        .coerceAtLeast(ALIGNMENT)
+                }
+                rawTarget = minOf(rawTarget, lowDiskSteadyCap)
+            }
+            return minOf(rawTarget, remainingBytes)
+        }
+
+        /**
+         * Distinguishes bounded metadata probes (`Range: bytes=0-65535`, suffix `bytes=-524288`, or
+         * tail `<Cues>`/`moov` probes near EOF while a header stream is open) from open-ended playback
+         * seeks (including near-EOF / post-credits seeks and segmented multi-MB media chunks).
+         */
+        internal fun isParallelBoundedProbeRequest(
+            hasRangeHeader: Boolean,
+            isSuffixRange: Boolean,
+            globalStart: Long,
+            requestedEnd: Long,
+            activeSize: Long,
+            isOpenEndedRange: Boolean = false,
+            hasActiveHeaderStream: Boolean = true
+        ): Boolean {
+            if (!hasRangeHeader || activeSize <= 0L) return false
+            val totalLength = (requestedEnd - globalStart) + 1L
+            if (totalLength !in 1L..PARALLEL_PROBE_MAX_BYTES || totalLength >= activeSize) return false
+            if (isSuffixRange) return true
+            val reachesEof = requestedEnd >= activeSize - 1L
+            if (!reachesEof) {
+                return !isOpenEndedRange && totalLength <= NON_EOF_BOUNDED_PROBE_MAX_BYTES
+            }
+            if (isOpenEndedRange && !hasActiveHeaderStream) return false
+            return globalStart > 0L && totalLength <= maxOf(PROBE_CHUNK_SIZE, activeSize / 4L)
+        }
 
         internal fun extractMp4MvhdDurationMs(header: ByteArray?): Long {
             if (header == null || header.size < 32) return 0L
@@ -197,7 +303,7 @@ class LocalStreamServer(
     }
 
     private var serverSocket: ServerSocket? = null
-    private val executor: ExecutorService = Executors.newCachedThreadPool()
+    @Volatile private var executor: ExecutorService = Executors.newCachedThreadPool()
     private val clients = java.util.concurrent.ConcurrentHashMap.newKeySet<Socket>()
 
     @Volatile private var activeFileId: Int = -1
@@ -206,7 +312,7 @@ class LocalStreamServer(
     @Volatile private var activeMime: String = "video/mp4"
     @Volatile private var detectedContainer: ContainerSpec? = null
     @Volatile private var activeParts: List<FilePart>? = null
-    @Volatile private var bytesStreamedSinceGc: Long = 0L
+    private val bytesStreamedSinceGc = AtomicLong(0L)
     @Volatile private var isRunning: Boolean = false
     @Volatile private var knownDurationMs: Long = 0L
     @Volatile var onDurationDiscovered: ((Long) -> Unit)? = null
@@ -255,7 +361,7 @@ class LocalStreamServer(
     @Volatile private var activeCastSubtitleSrtUrl: String? = null
     @Volatile private var activeCastSubtitleTrackNum: Int = -1
     @Volatile private var activeCastSubtitleStartMs: Long = 0L
-    @Volatile private var currentGoogleCastVttSlot: Long = 1L
+    private val currentGoogleCastVttSlot = AtomicLong(1L)
     @Volatile private var lastServedGoogleCastVttTrackNum: Int = -1
     @Volatile private var lastServedGoogleCastVttCueCount: Int = 0
     @Volatile private var lastServedGoogleCastVttStartMs: Long = 0L
@@ -274,6 +380,25 @@ class LocalStreamServer(
         },
         directByteReader = { logicalOffset, dst, dstOffset, length ->
             readLogicalRangeDirect(logicalOffset, dst, dstOffset, length) { !isRunning }
+        },
+        isLogicalOffsetInActivePart = { logicalOffset ->
+            val parts = activeParts
+            val curPart = currentStreamingPartFileId
+            val streamSock = currentStreamingSocket
+            val hasOpenStreamSocket = streamSock != null && !streamSock.isClosed
+            if (parts.isNullOrEmpty() || curPart <= 0 || !hasOpenStreamSocket) {
+                true
+            } else {
+                resolvePart(logicalOffset.coerceAtLeast(0L) + videoOffset).first == curPart
+            }
+        },
+        partIdForLogicalOffset = { logicalOffset ->
+            val parts = activeParts
+            if (parts.isNullOrEmpty()) {
+                activeFileId
+            } else {
+                resolvePart(logicalOffset.coerceAtLeast(0L) + videoOffset).first
+            }
         }
     )
 
@@ -287,19 +412,25 @@ class LocalStreamServer(
         }
     )
 
+    private val requestSwapLock = Any()
     private val activeRequestId = AtomicLong(0L)
     private val activeBoundedProbeCount = java.util.concurrent.atomic.AtomicInteger(0)
     private val lastRemoteMediaWriteAtMs = AtomicLong(0L)
     private val totalRemoteMediaBytesSent = AtomicLong(0L)
     @Volatile private var currentStreamingSocket: Socket? = null
+    @Volatile private var currentStreamingStartOffset: Long = -1L
+    @Volatile private var currentStreamingPartFileId: Int = -1
+    private val currentStreamingBytesDelivered = AtomicLong(0L)
+    private val activeProbeSockets = java.util.concurrent.ConcurrentHashMap.newKeySet<Socket>()
     private val ownerToken = "lss_${System.nanoTime()}"
     private var storedSevenZip = false
     private var archiveError: ((String) -> Unit)? = null
     @Volatile private var archiveReady = false
     @Volatile private var archiveFailure: String? = null
-    private var archiveTotal = 0L
-    private var videoOffset = 0L
+    @Volatile private var archiveTotal = 0L
+    @Volatile private var videoOffset = 0L
 
+    @Volatile
     var listeningPort: Int = 0
         private set
 
@@ -311,13 +442,20 @@ class LocalStreamServer(
         storedSevenZip: Boolean = false,
         archiveError: ((String) -> Unit)? = null
     ): String {
-        // Close previous socket without wiping cache during startup
+        // Close previous sockets without wiping cache during startup
         isRunning = false
         liveTranscodeManager.stopActiveSession()
+        cancelActiveDirectStreamSockets()
+        clients.forEach { try { it.close() } catch (_: Exception) {} }
+        clients.clear()
         try {
             serverSocket?.close()
         } catch (_: Exception) {}
         serverSocket = null
+
+        if (executor.isShutdown || executor.isTerminated) {
+            executor = Executors.newCachedThreadPool()
+        }
 
         activeFileId = fileId
         isSizeEstimated = totalSize <= 0L
@@ -331,8 +469,9 @@ class LocalStreamServer(
         archiveFailure = null
         archiveTotal = activeSize
         videoOffset = 0L
-        bytesStreamedSinceGc = 0L
+        bytesStreamedSinceGc.set(0L)
         knownDurationMs = 0L
+        estimatedBitrateHintBps = 0L
         lastRemoteMediaWriteAtMs.set(0L)
         totalRemoteMediaBytesSent.set(0L)
 
@@ -350,7 +489,7 @@ class LocalStreamServer(
             activeCastSubtitleSrtUrl = null
             activeCastSubtitleTrackNum = -1
             activeCastSubtitleStartMs = 0L
-            currentGoogleCastVttSlot = 1L
+            currentGoogleCastVttSlot.set(1L)
             lastServedGoogleCastVttTrackNum = -1
             lastServedGoogleCastVttCueCount = 0
             lastServedGoogleCastVttStartMs = 0L
@@ -364,27 +503,37 @@ class LocalStreamServer(
         }
         matroskaSubtitleExtractor.reset()
 
-        isRunning = true
-        runCatching { engine.onStreamOwnerStarted(ownerToken) }
-
         // Bind to all local interfaces (0.0.0.0) so 127.0.0.1, Google Cast, and DLNA Smart TVs all work
         val s = ServerSocket(0, 24)
         serverSocket = s
         listeningPort = s.localPort
+        isRunning = true
+        runCatching { engine?.onStreamOwnerStarted(ownerToken) }
 
         val streamUrl = "http://127.0.0.1:$listeningPort/stream"
         activeRequestId.set(0L)
         activeBoundedProbeCount.set(0)
+        currentStreamingSocket = null
+        currentStreamingStartOffset = -1L
+        currentStreamingPartFileId = multipartParts?.firstOrNull()?.fileId ?: fileId
+        currentStreamingBytesDelivered.set(0L)
+        activeProbeSockets.clear()
         com.cineflix.android.util.ErrorLogCollector.log(TAG, "start: fileId=$fileId size=$activeSize port=$listeningPort parts=${multipartParts?.size ?: 1}")
         Log.i(TAG, "🚀 LocalStreamServer iniciado en $streamUrl (size=$activeSize, mime=$activeMime, parts=${multipartParts?.size ?: 1})")
 
-        executor.execute {
+        val exec = executor
+        exec.execute {
             while (isRunning && !s.isClosed) {
                 try {
                     val client = s.accept()
                     clients.add(client)
-                    executor.execute {
-                        try { handleClient(client) } finally { clients.remove(client) }
+                    try {
+                        exec.execute {
+                            try { handleClient(client) } finally { clients.remove(client) }
+                        }
+                    } catch (_: java.util.concurrent.RejectedExecutionException) {
+                        clients.remove(client)
+                        try { client.close() } catch (_: Exception) {}
                     }
                 } catch (e: Exception) {
                     if (isRunning) {
@@ -544,14 +693,68 @@ class LocalStreamServer(
         liveTranscodeManager.stopActiveSession()
     }
 
+    fun getCurrentStreamingPartFileId(): Int = currentStreamingPartFileId
+
+    private fun releasePartSlotFromCache(fileId: Int) {
+        if (fileId <= 0) return
+        val releaser = customSlotReleaser
+        if (releaser != null) {
+            releaser(fileId)
+        } else {
+            engine?.releaseVideoCacheSlotAsync(fileId)
+        }
+    }
+
+    /**
+     * Releases an inactive multipart slot from `BoundedVideoCache` once its metadata (`cachedTailSlice`
+     * for the EOF `<Cues>`/`moov` part, or `cachedHeadPrefix` for a finished/skipped earlier part) is
+     * already pinned in RAM, freeing disk space and leaving cache slots open for active video streaming.
+     */
+    private fun maybeReleaseInactivePinnedPartSlot(candidateFileId: Int) {
+        if (candidateFileId <= 0) return
+        val parts = activeParts ?: return
+        if (parts.size < 2) return
+        val curPartId = currentStreamingPartFileId
+        if (candidateFileId == curPartId) return
+
+        val candIdx = parts.indexOfFirst { it.fileId == candidateFileId }
+        val curIdx = parts.indexOfFirst { it.fileId == curPartId }
+        if (candIdx < 0) return
+
+        // Do not evict the immediate next part on tiny <32 MB synthetic clips when playback is about to cross into it
+        if (curIdx >= 0 && candIdx == curIdx + 1 && parts[curIdx].size < 32L * 1024L * 1024L) {
+            return
+        }
+        // Only release Part #0 once its 512 KB header is safely pinned in cachedHeadPrefix
+        if (candIdx == 0 && cachedHeadPrefix == null) {
+            return
+        }
+        releasePartSlotFromCache(candidateFileId)
+    }
+
     private fun cancelActiveDirectStreamSockets() {
         activeRequestId.incrementAndGet()
         val oldSocket = currentStreamingSocket
         currentStreamingSocket = null
+        currentStreamingStartOffset = -1L
+        currentStreamingBytesDelivered.set(0L)
         if (oldSocket != null && !oldSocket.isClosed) {
             try {
                 oldSocket.close()
             } catch (_: Exception) {}
+        }
+        closeActiveProbeSockets()
+    }
+
+    private fun closeActiveProbeSockets() {
+        val snapshot = activeProbeSockets.toList()
+        activeProbeSockets.clear()
+        for (probeSock in snapshot) {
+            if (!probeSock.isClosed) {
+                try {
+                    probeSock.close()
+                } catch (_: Exception) {}
+            }
         }
     }
 
@@ -575,18 +778,47 @@ class LocalStreamServer(
 
         if (prewarmSession) {
             cancelActiveDirectStreamSockets()
-            val spec = buildCurrentTranscodeSpec(safeStartMs, forceVideoTranscode)
+            val spec = buildCurrentTranscodeSpec(
+                startPositionMs = safeStartMs,
+                forceVideoTranscode = forceVideoTranscode,
+                isOrsayTv = isOrsayTv
+            )
             liveTranscodeManager.getOrStartSession(spec)
         }
         return "http://$lanIp:$listeningPort/stream/live_transcode.ts?sid=$sid&te=$te&startMs=$safeStartMs&v=$vFlag&orsay=$orsayFlag"
+    }
+
+    @Volatile private var estimatedBitrateHintBps: Long = 0L
+
+    fun setEstimatedBitrateHintBps(bitrateBps: Long) {
+        if (bitrateBps > 0L) {
+            estimatedBitrateHintBps = bitrateBps
+        }
+    }
+
+    private fun estimateActiveSourceBitrateBps(): Long {
+        if (activeSize <= 0L) return estimatedBitrateHintBps.coerceAtLeast(0L)
+        if (knownDurationMs >= 10_000L) {
+            return ((activeSize.toDouble() * 8_000.0) / knownDurationMs.toDouble()).toLong().coerceAtLeast(0L)
+        }
+        if (estimatedBitrateHintBps > 0L) {
+            return estimatedBitrateHintBps
+        }
+        // Large >= 16 GB containers whose MP4 moov / duration is at EOF still exceed 18.5 Mbps over a 110m baseline
+        if (activeSize >= 16L * 1024L * 1024L * 1024L) {
+            return ((activeSize.toDouble() * 8_000.0) / 6_600_000.0).toLong().coerceAtLeast(0L)
+        }
+        return 0L
     }
 
     private fun buildCurrentTranscodeSpec(
         startPositionMs: Long,
         forceVideoTranscode: Boolean,
         baseByteOffset: Long = 0L,
-        tsPtsOffsetMs: Long = 0L
+        tsPtsOffsetMs: Long = 0L,
+        isOrsayTv: Boolean = false
     ): LiveTranscodeManager.SessionSpec {
+        val estBitrate = estimateActiveSourceBitrateBps()
         return synchronized(trackPatchLock) {
             LiveTranscodeManager.SessionSpec(
                 startPositionMs = startPositionMs.coerceAtLeast(0L),
@@ -598,7 +830,9 @@ class LocalStreamServer(
                 forceVideoTranscode = forceVideoTranscode,
                 baseByteOffset = baseByteOffset.coerceAtLeast(0L),
                 tsPtsOffsetMs = tsPtsOffsetMs.coerceAtLeast(0L),
-                durationHintMs = knownDurationMs
+                durationHintMs = knownDurationMs,
+                isOrsayTv = isOrsayTv,
+                sourceBitrateBps = estBitrate
             )
         }
     }
@@ -701,10 +935,15 @@ class LocalStreamServer(
         val subNeedsGpuBurnIn = forceSubtitleBurnIn ||
             (activeMkvSub?.isImageSubtitle == true)
 
+        val estimatedBitrateBps = estimateActiveSourceBitrateBps()
+        val isHighBitrateForWifiCast =
+            estimatedBitrateBps >= LiveTranscodeManager.HIGH_CAST_WIFI_BITRATE_THRESHOLD_BPS
+
         val containerOrVideoNeedsTranscode = isOrsay ||
             spec.extension == "webm" ||
             spec.extension == "avi" ||
-            (mkvInfo?.hasExoticVideoCodec == true)
+            (mkvInfo?.hasExoticVideoCodec == true) ||
+            isHighBitrateForWifiCast
 
         val usePrimaryLiveTranscode = forceLiveTranscode ||
             containerOrVideoNeedsTranscode ||
@@ -725,7 +964,8 @@ class LocalStreamServer(
                 (mkvInfo?.hasExoticVideoCodec == true) ||
                 spec.extension == "webm" ||
                 (activeMkvSub?.isImageSubtitle == true) ||
-                forceSubtitleBurnIn
+                forceSubtitleBurnIn ||
+                isHighBitrateForWifiCast
 
             val liveUrl = buildLiveTranscodeUrl(
                 lanIp = lanIp,
@@ -924,12 +1164,20 @@ class LocalStreamServer(
         activeCastClusterBlockSwapper?.seedBoundaries(matroskaSubtitleExtractor.getDiscoveredClusterOffsets())
         activeCastSubtitleTrackNum = activeMkvSub.trackNumber
         activeCastSubtitleStartMs = safeStartMs
-        currentGoogleCastVttSlot = 1L
+        currentGoogleCastVttSlot.set(1L)
         lastServedGoogleCastVttTrackNum = -1
         lastServedGoogleCastVttCoveredUntilMs = 0L
         pendingGoogleCastSlotAdvance = false
         lastGoogleCastSlotSwitchAtMs = System.currentTimeMillis()
         return "http://$lanIp:$listeningPort/stream/cineflix_e${epoch}_s1.vtt"
+    }
+
+    private fun advanceGoogleCastVttSlot(): Long {
+        while (true) {
+            val prev = currentGoogleCastVttSlot.get()
+            val next = (prev % GOOGLE_CAST_SUBTITLE_SLOT_COUNT.toLong()) + 1L
+            if (currentGoogleCastVttSlot.compareAndSet(prev, next)) return next
+        }
     }
 
     /**
@@ -952,6 +1200,8 @@ class LocalStreamServer(
         }
         val safePos = currentPositionMs.coerceAtLeast(0L)
         activeCastSubtitleStartMs = safePos
+        lastServedGoogleCastVttTrackNum = -1
+        lastServedGoogleCastVttCoveredUntilMs = 0L
 
         if (subtitleMode != MatroskaEbmlTrackPatcher.SubtitlePatchMode.SELECT_SINGLE) {
             activeCastSubtitleTrackNum = -1
@@ -960,40 +1210,53 @@ class LocalStreamServer(
             return
         }
 
-        executor.execute {
-            val mkvInfo = ensureMatroskaHeaderParsed()
-            val activeMkvSub = mkvInfo?.let { info ->
-                info.subtitleTracks.firstOrNull { subtitleTrackNumber != null && it.trackNumber == subtitleTrackNumber }
-                    ?: subtitleOrdinal?.let { info.subtitleTracks.getOrNull(it) }
-                    ?: info.subtitleTracks.firstOrNull { !it.isImageSubtitle && it.isDefault }
-                    ?: info.subtitleTracks.firstOrNull { !it.isImageSubtitle }
-            }
-            if (mkvInfo == null || activeMkvSub == null || activeMkvSub.isImageSubtitle) {
-                activeCastSubtitleTrackNum = -1
-                onSlotReady(null)
-                return@execute
-            }
+        val exec = executor
+        if (!isRunning || exec.isShutdown) {
+            onSlotReady(null)
+            return
+        }
+        try {
+            exec.execute {
+                if (!isRunning) {
+                    onSlotReady(null)
+                    return@execute
+                }
+                val mkvInfo = ensureMatroskaHeaderParsed()
+                val activeMkvSub = mkvInfo?.let { info ->
+                    info.subtitleTracks.firstOrNull { subtitleTrackNumber != null && it.trackNumber == subtitleTrackNumber }
+                        ?: subtitleOrdinal?.let { info.subtitleTracks.getOrNull(it) }
+                        ?: info.subtitleTracks.firstOrNull { !it.isImageSubtitle && it.isDefault }
+                        ?: info.subtitleTracks.firstOrNull { !it.isImageSubtitle }
+                }
+                if (mkvInfo == null || activeMkvSub == null || activeMkvSub.isImageSubtitle) {
+                    activeCastSubtitleTrackNum = -1
+                    onSlotReady(null)
+                    return@execute
+                }
 
-            activeBoundedProbeCount.incrementAndGet()
-            try {
-                matroskaSubtitleExtractor.prewarmAndBuildSrtBytes(
-                    info = mkvInfo,
-                    targetTrackNumber = activeMkvSub.trackNumber,
-                    startPositionMs = safePos,
-                    baseOffsetMs = 0L,
-                    maxBudgetMs = 1800L
-                )
-            } finally {
-                activeBoundedProbeCount.decrementAndGet()
+                activeBoundedProbeCount.incrementAndGet()
+                try {
+                    matroskaSubtitleExtractor.prewarmAndBuildSrtBytes(
+                        info = mkvInfo,
+                        targetTrackNumber = activeMkvSub.trackNumber,
+                        startPositionMs = safePos,
+                        baseOffsetMs = 0L,
+                        maxBudgetMs = 1800L
+                    )
+                } finally {
+                    activeBoundedProbeCount.decrementAndGet()
+                }
+                if (!isRunning) return@execute
+                activeCastClusterBlockSwapper?.seedBoundaries(matroskaSubtitleExtractor.getDiscoveredClusterOffsets())
+                activeCastSubtitleTrackNum = activeMkvSub.trackNumber
+                activeCastSubtitleStartMs = safePos
+                val nextSlot = advanceGoogleCastVttSlot()
+                lastGoogleCastSlotSwitchAtMs = System.currentTimeMillis()
+                pendingGoogleCastSlotAdvance = false
+                onSlotReady(nextSlot)
             }
-            activeCastClusterBlockSwapper?.seedBoundaries(matroskaSubtitleExtractor.getDiscoveredClusterOffsets())
-            activeCastSubtitleTrackNum = activeMkvSub.trackNumber
-            activeCastSubtitleStartMs = safePos
-            val nextSlot = (currentGoogleCastVttSlot % GOOGLE_CAST_SUBTITLE_SLOT_COUNT.toLong()) + 1L
-            currentGoogleCastVttSlot = nextSlot
-            lastGoogleCastSlotSwitchAtMs = System.currentTimeMillis()
-            pendingGoogleCastSlotAdvance = false
-            onSlotReady(nextSlot)
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            onSlotReady(null)
         }
     }
 
@@ -1021,34 +1284,39 @@ class LocalStreamServer(
             return
         }
 
-        executor.execute {
-            val mkvInfo = matroskaHeaderInfo ?: ensureMatroskaHeaderParsed() ?: return@execute
-            // Wait briefly (250ms) so Chromecast's video seek Range request gets its first 512 KB chunk first
-            try {
-                Thread.sleep(250L)
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
-                return@execute
+        val exec = executor
+        if (!isRunning || exec.isShutdown) return
+        try {
+            exec.execute {
+                val mkvInfo = matroskaHeaderInfo ?: ensureMatroskaHeaderParsed() ?: return@execute
+                // Wait briefly (250ms) so Chromecast's video seek Range request gets its first 512 KB chunk first
+                try {
+                    Thread.sleep(250L)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return@execute
+                }
+                if (!isRunning || activeCastSubtitleTrackNum != trackNum) return@execute
+                activeBoundedProbeCount.incrementAndGet()
+                try {
+                    matroskaSubtitleExtractor.prewarmAndBuildSrtBytes(
+                        info = mkvInfo,
+                        targetTrackNumber = trackNum,
+                        startPositionMs = safeTarget,
+                        baseOffsetMs = 0L,
+                        maxBudgetMs = 1600L
+                    )
+                } finally {
+                    activeBoundedProbeCount.decrementAndGet()
+                }
+                if (!isRunning || activeCastSubtitleTrackNum != trackNum) return@execute
+                activeCastClusterBlockSwapper?.seedBoundaries(matroskaSubtitleExtractor.getDiscoveredClusterOffsets())
+                val nextSlot = advanceGoogleCastVttSlot()
+                lastGoogleCastSlotSwitchAtMs = System.currentTimeMillis()
+                pendingGoogleCastSlotAdvance = false
+                onSlotReady(nextSlot)
             }
-            if (!isRunning || activeCastSubtitleTrackNum != trackNum) return@execute
-            activeBoundedProbeCount.incrementAndGet()
-            try {
-                matroskaSubtitleExtractor.prewarmAndBuildSrtBytes(
-                    info = mkvInfo,
-                    targetTrackNumber = trackNum,
-                    startPositionMs = safeTarget,
-                    baseOffsetMs = 0L,
-                    maxBudgetMs = 1600L
-                )
-            } finally {
-                activeBoundedProbeCount.decrementAndGet()
-            }
-            activeCastClusterBlockSwapper?.seedBoundaries(matroskaSubtitleExtractor.getDiscoveredClusterOffsets())
-            val nextSlot = (currentGoogleCastVttSlot % GOOGLE_CAST_SUBTITLE_SLOT_COUNT.toLong()) + 1L
-            currentGoogleCastVttSlot = nextSlot
-            lastGoogleCastSlotSwitchAtMs = System.currentTimeMillis()
-            pendingGoogleCastSlotAdvance = false
-            onSlotReady(nextSlot)
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
         }
     }
 
@@ -1089,33 +1357,49 @@ class LocalStreamServer(
             (availableUntil > coveredUntil || pendingGoogleCastSlotAdvance || safePos < lastServedGoogleCastVttStartMs - 15_000L)
         ) {
             pendingGoogleCastSlotAdvance = false
-            val nextSlot = (currentGoogleCastVttSlot % GOOGLE_CAST_SUBTITLE_SLOT_COUNT.toLong()) + 1L
-            currentGoogleCastVttSlot = nextSlot
+            val nextSlot = advanceGoogleCastVttSlot()
             lastGoogleCastSlotSwitchAtMs = now
             return nextSlot
         }
 
-        if (info != null && asyncSubtitlePrewarmBusy.compareAndSet(false, true)) {
-            executor.execute {
-                try {
-                    activeBoundedProbeCount.incrementAndGet()
+        if (info != null &&
+            isRunning &&
+            matroskaSubtitleExtractor.hasUnextractedCueInActivePartAfter(info, trackNum, safePos) &&
+            asyncSubtitlePrewarmBusy.compareAndSet(false, true)
+        ) {
+            val exec = executor
+            if (!isRunning || exec.isShutdown) {
+                asyncSubtitlePrewarmBusy.set(false)
+                return -1L
+            }
+            try {
+                exec.execute {
                     try {
-                        matroskaSubtitleExtractor.prewarmAndBuildSrtBytes(
-                            info = info,
-                            targetTrackNumber = trackNum,
-                            startPositionMs = safePos,
-                            baseOffsetMs = 0L,
-                            maxBudgetMs = 1400L
-                        )
+                        if (!isRunning) return@execute
+                        val beforeCount = matroskaSubtitleExtractor.getHarvestedCueCount(trackNum)
+                        activeBoundedProbeCount.incrementAndGet()
+                        try {
+                            matroskaSubtitleExtractor.prewarmAndBuildSrtBytes(
+                                info = info,
+                                targetTrackNumber = trackNum,
+                                startPositionMs = safePos,
+                                baseOffsetMs = 0L,
+                                maxBudgetMs = 1400L
+                            )
+                        } finally {
+                            activeBoundedProbeCount.decrementAndGet()
+                        }
+                        activeCastClusterBlockSwapper?.seedBoundaries(matroskaSubtitleExtractor.getDiscoveredClusterOffsets())
+                        if (matroskaSubtitleExtractor.getHarvestedCueCount(trackNum) > beforeCount) {
+                            pendingGoogleCastSlotAdvance = true
+                        }
+                    } catch (_: Exception) {
                     } finally {
-                        activeBoundedProbeCount.decrementAndGet()
+                        asyncSubtitlePrewarmBusy.set(false)
                     }
-                    activeCastClusterBlockSwapper?.seedBoundaries(matroskaSubtitleExtractor.getDiscoveredClusterOffsets())
-                    pendingGoogleCastSlotAdvance = true
-                } catch (_: Exception) {
-                } finally {
-                    asyncSubtitlePrewarmBusy.set(false)
                 }
+            } catch (_: java.util.concurrent.RejectedExecutionException) {
+                asyncSubtitlePrewarmBusy.set(false)
             }
         }
         return -1L
@@ -1152,7 +1436,7 @@ class LocalStreamServer(
             return sniffContainerFromHeader(null, activeMime)
         }
         try {
-            val head = readLogicalVideoPrefix(256)
+            val head = readLogicalVideoPrefix(minOf(FIRST_CHUNK_SIZE, activeSize).toInt())
             if (head != null && head.size >= 12) {
                 val sniffed = sniffContainerFromHeader(head, activeMime)
                 detectedContainer = sniffed
@@ -1252,16 +1536,23 @@ class LocalStreamServer(
         while (done < targetLen && isRunning) {
             val (partFileId, localOffset) = resolvePart(videoOffset + done)
             val partSize = activeParts?.find { it.fileId == partFileId }?.size ?: activeSize
-            val canTake = minOf((targetLen - done).toLong(), partSize - localOffset).toInt()
-            if (canTake <= 0) break
+            val rawCanTake = minOf((targetLen - done).toLong(), partSize - localOffset).toInt()
+            if (rawCanTake <= 0) break
 
             val alignedOffset = localOffset - (localOffset % ALIGNMENT)
             val skip = (localOffset - alignedOffset).toInt()
+            val canTake = clampPayloadCountForCacheBudget(rawCanTake.toLong(), skip).toInt()
             val blocks = ((skip + canTake + ALIGNMENT - 1) / ALIGNMENT)
             val fetchSize = min(blocks * ALIGNMENT, partSize - alignedOffset)
             if (fetchSize <= skip) break
 
-            val data = engine.readBoundedVideoRange(partFileId, alignedOffset, fetchSize) { !isRunning } ?: return null
+            val data = readBoundedRange(
+                fileId = partFileId,
+                offset = alignedOffset,
+                count = fetchSize,
+                isCancelled = { !isRunning },
+                fileSizeHint = partSize
+            ) ?: return null
             val available = data.size - skip
             if (available <= 0) return null
             val copyCount = minOf(canTake, available)
@@ -1278,6 +1569,44 @@ class LocalStreamServer(
             }
         }
         return result
+    }
+
+    private fun currentCacheLimitBytes(): Long =
+        customCacheBudgetProvider?.invoke()?.first ?: (engine?.getCurrentVideoCacheLimitBytes() ?: -1L)
+
+    private fun currentCacheReadAheadBytes(): Long =
+        customCacheBudgetProvider?.invoke()?.second ?: (engine?.getCurrentVideoReadAheadBytes() ?: -1L)
+
+    private fun maxSafeAlignedFetchBytes(): Long {
+        val limit = currentCacheLimitBytes()
+        if (limit <= 0L || limit >= 48L * 1024L * 1024L) return Long.MAX_VALUE
+        val halfAligned = com.cineflix.android.BoundedVideoCache.alignDownToTdlibChunk(limit / 2L)
+        if (halfAligned >= ALIGNMENT) return halfAligned
+        return com.cineflix.android.BoundedVideoCache.alignDownToTdlibChunk(limit).coerceAtLeast(ALIGNMENT)
+    }
+
+    private fun clampPayloadCountForCacheBudget(requestedPayloadBytes: Long, offsetInsideBlock: Int): Long {
+        val maxFetch = maxSafeAlignedFetchBytes()
+        if (maxFetch == Long.MAX_VALUE) return requestedPayloadBytes
+        val maxPayload = (maxFetch - offsetInsideBlock.toLong()).coerceAtLeast(1L)
+        return minOf(requestedPayloadBytes, maxPayload)
+    }
+
+    private fun readBoundedRange(
+        fileId: Int,
+        offset: Long,
+        count: Long,
+        fileSizeHint: Long,
+        isCancelled: (() -> Boolean)? = null
+    ): ByteArray? {
+        customRangeReader?.let { return it(fileId, offset, count, fileSizeHint, isCancelled) }
+        return engine?.readBoundedVideoRange(
+            fileId = fileId,
+            offset = offset,
+            count = count,
+            fileSizeHint = fileSizeHint,
+            isCancelled = isCancelled
+        )
     }
 
     /**
@@ -1327,11 +1656,12 @@ class LocalStreamServer(
 
             val (partFileId, localOffset) = resolvePart(curPos + videoOffset)
             val partSize = activeParts?.find { it.fileId == partFileId }?.size ?: activeSize
-            val canTake = minOf(rem.toLong(), partSize - localOffset).toInt()
-            if (canTake <= 0) break
+            val rawCanTake = minOf(rem.toLong(), partSize - localOffset).toInt()
+            if (rawCanTake <= 0) break
 
             val alignedOffset = localOffset - (localOffset % ALIGNMENT)
             val skip = (localOffset - alignedOffset).toInt()
+            val canTake = clampPayloadCountForCacheBudget(rawCanTake.toLong(), skip).toInt()
             val blocks = ((skip + canTake + ALIGNMENT - 1) / ALIGNMENT)
             val fetchSize = min(blocks * ALIGNMENT, partSize - alignedOffset)
             if (fetchSize <= skip) break
@@ -1340,7 +1670,13 @@ class LocalStreamServer(
             var attempts = 0
             while (attempts < 20 && isRunning && !isCancelled()) {
                 attempts++
-                chunk = engine.readBoundedVideoRange(partFileId, alignedOffset, fetchSize) { !isRunning || isCancelled() }
+                chunk = readBoundedRange(
+                    fileId = partFileId,
+                    offset = alignedOffset,
+                    count = fetchSize,
+                    isCancelled = { !isRunning || isCancelled() },
+                    fileSizeHint = partSize
+                )
                 if (chunk != null && chunk.size > skip) break
                 if (!isRunning || isCancelled()) break
                 try {
@@ -1361,9 +1697,9 @@ class LocalStreamServer(
                 if (prevHead == null || cap > prevHead.size) {
                     cachedHeadPrefix = chunk.copyOfRange(skip, skip + cap)
                 }
-            } else if (curPos >= maxOf(0L, activeSize - PARALLEL_PROBE_MAX_BYTES) &&
+            } else if (curPos >= maxOf(0L, activeSize - MAX_PINNED_TAIL_SLICE_BYTES) &&
                 curPos + copyCount == activeSize &&
-                copyCount <= PARALLEL_PROBE_MAX_BYTES.toInt()
+                copyCount <= MAX_PINNED_TAIL_SLICE_BYTES.toInt()
             ) {
                 val prevTail = cachedTailSlice
                 if (prevTail == null || curPos < prevTail.startOffset) {
@@ -1371,13 +1707,16 @@ class LocalStreamServer(
                         startOffset = curPos,
                         bytes = chunk.copyOfRange(skip, skip + copyCount)
                     )
+                    maybeReleaseInactivePinnedPartSlot(partFileId)
                 }
             }
 
             done += copyCount
             if (copyCount < canTake) break
         }
-        if (done > 16 && logicalOffset >= maxOf(0L, activeSize - PARALLEL_PROBE_MAX_BYTES)) {
+        if (done in 17..MAX_PINNED_TAIL_SLICE_BYTES.toInt() &&
+            logicalOffset >= maxOf(0L, activeSize - MAX_PINNED_TAIL_SLICE_BYTES)
+        ) {
             val fullSlice = dst.copyOfRange(dstOffset, dstOffset + done)
             val prevTail = cachedTailSlice
             if (prevTail == null ||
@@ -1388,6 +1727,8 @@ class LocalStreamServer(
                     startOffset = logicalOffset,
                     bytes = fullSlice
                 )
+                val (tailPartFileId, _) = resolvePart((logicalOffset + done - 1L).coerceAtLeast(0L) + videoOffset)
+                maybeReleaseInactivePinnedPartSlot(tailPartFileId)
             }
             matroskaHeaderInfo?.let { mkvInfo ->
                 matroskaSubtitleExtractor.onPotentialCuesSliceRead(
@@ -1404,12 +1745,16 @@ class LocalStreamServer(
 
     fun stop() {
         isRunning = false
-        runCatching { engine.onStreamOwnerStopped(ownerToken) }
+        runCatching { engine?.onStreamOwnerStopped(ownerToken) }
         liveTranscodeManager.stopActiveSession()
         activeRequestId.incrementAndGet()
         lastRemoteMediaWriteAtMs.set(0L)
         totalRemoteMediaBytesSent.set(0L)
         currentStreamingSocket = null
+        currentStreamingStartOffset = -1L
+        currentStreamingPartFileId = -1
+        currentStreamingBytesDelivered.set(0L)
+        closeActiveProbeSockets()
         clients.forEach { try { it.close() } catch (_: Exception) {} }
         clients.clear()
         executor.shutdownNow()
@@ -1438,14 +1783,10 @@ class LocalStreamServer(
         }
         matroskaSubtitleExtractor.reset()
 
-        // Optimize storage when no replacement stream server is already running
-        try {
-            if (!engine.hasActiveStreamOwners()) {
-                engine.optimizeStorage(0L, immunityDelaySec = 0)
-            }
-        } catch (_: Exception) {}
+        // Storage optimization is handled centrally by purgeAllStreamingCaches() on idle exit
+        // (never between rapid switchStreamInPlace / prepareForMovieReplacement handoffs).
         com.cineflix.android.util.ErrorLogCollector.log(TAG, "stop: LocalStreamServer stopped")
-        Log.i(TAG, "🛑 LocalStreamServer detenido y almacenamiento optimizado")
+        Log.i(TAG, "🛑 LocalStreamServer detenido")
     }
 
     private fun handleClient(socket: Socket) {
@@ -1590,7 +1931,7 @@ class LocalStreamServer(
                 val start = range.first
                 val requestedEnd = range.second
 
-                if (start >= total || requestedEnd < start) {
+                if (start < 0L || start >= total || requestedEnd < start) {
                     val err = "HTTP/1.1 416 Range Not Satisfiable\r\n" +
                               "Content-Range: bytes */$total\r\n" +
                               buildCommonDlnaAndCorsHeaders(isOrsayMkvRoute, wantsSamsungMediaInfo, captionSrtUrl) +
@@ -1605,6 +1946,8 @@ class LocalStreamServer(
                     globalStart = start,
                     requestedEnd = requestedEnd,
                     hasRangeHeader = hasRangeHeader,
+                    isSuffixRange = isSuffixRangeHeader(rangeHeader),
+                    isOpenEndedRange = isOpenEndedRangeHeader(rangeHeader),
                     responseMime = responseMime,
                     isRemoteCastRoute = isRemoteCastRoute,
                     isOrsayMkvRoute = isOrsayMkvRoute,
@@ -1634,7 +1977,12 @@ class LocalStreamServer(
         }
         val remainingDurMs = if (knownDurationMs > startMs) knownDurationMs - startMs else knownDurationMs
         val dlnaHeaders = buildLiveTranscodeDlnaHeaders(isOrsay, wantsSamsungMediaInfo, remainingDurMs)
-        val virtualTotalSize = LiveTranscodeManager.computeVirtualLiveTsSizeBytes(remainingDurMs, is1080p = true)
+        val virtualTotalSize = LiveTranscodeManager.computeVirtualLiveTsSizeBytes(
+            remainingDurationMs = remainingDurMs,
+            is1080p = true,
+            isOrsayTv = isOrsay,
+            sourceBitrateBps = estimateActiveSourceBitrateBps()
+        )
 
         val out = socket.getOutputStream()
         if (method == "HEAD") {
@@ -1720,7 +2068,8 @@ class LocalStreamServer(
             startPositionMs = effectiveStartMs,
             forceVideoTranscode = forceVideoTranscode,
             baseByteOffset = effectiveBaseByteOffset,
-            tsPtsOffsetMs = effectiveTsPtsOffsetMs
+            tsPtsOffsetMs = effectiveTsPtsOffsetMs,
+            isOrsayTv = isOrsay
         )
         var session = liveTranscodeManager.getOrStartSession(spec)
         if (!isFarEofProbe) {
@@ -1730,7 +2079,8 @@ class LocalStreamServer(
                     startPositionMs = effectiveStartMs,
                     forceVideoTranscode = true,
                     baseByteOffset = effectiveBaseByteOffset,
-                    tsPtsOffsetMs = effectiveTsPtsOffsetMs
+                    tsPtsOffsetMs = effectiveTsPtsOffsetMs,
+                    isOrsayTv = isOrsay
                 )
                 session = liveTranscodeManager.getOrStartSession(spec)
             }
@@ -2062,12 +2412,19 @@ class LocalStreamServer(
             check(isRunning) { "Reproducción cancelada" }
             val (id, local) = resolvePart(offset + done)
             val size = activeParts?.first { it.fileId == id }?.size ?: archiveTotal
-            val take = minOf((count - done).toLong(), size - local).toInt()
-            check(take > 0) { "Parte 7z incompleta" }
+            val rawTake = minOf((count - done).toLong(), size - local).toInt()
+            check(rawTake > 0) { "Parte 7z incompleta" }
             val aligned = local - local % ALIGNMENT
             val skip = (local - aligned).toInt()
+            val take = clampPayloadCountForCacheBudget(rawTake.toLong(), skip).toInt()
             val fetch = minOf(((skip + take + ALIGNMENT - 1) / ALIGNMENT) * ALIGNMENT, size - aligned)
-            val data = engine.readBoundedVideoRange(id, aligned, fetch)
+            val data = readBoundedRange(
+                fileId = id,
+                offset = aligned,
+                count = fetch,
+                isCancelled = { !isRunning },
+                fileSizeHint = size
+            )
                 ?: throw java.io.IOException("No se pudo descargar el índice 7z; comprueba la conexión y las partes")
             check(data.size >= skip + take) { "Lectura 7z incompleta" }
             data.copyInto(result, done, skip, skip + take)
@@ -2081,6 +2438,8 @@ class LocalStreamServer(
         globalStart: Long,
         requestedEnd: Long,
         hasRangeHeader: Boolean,
+        isSuffixRange: Boolean = false,
+        isOpenEndedRange: Boolean = false,
         responseMime: String,
         isRemoteCastRoute: Boolean,
         isOrsayMkvRoute: Boolean,
@@ -2100,26 +2459,60 @@ class LocalStreamServer(
         val requestRegionPatch = if (isRemoteCastRoute) activeCastRegionPatch else null
         val requestClusterSwapper = if (isRemoteCastRoute) activeCastClusterBlockSwapper else null
 
-        // Smart TV DLNA players (Samsung Tizen, Samsung Orsay, LG webOS, Sony) often issue a small bounded
-        // tail/header Range probe (e.g. 64KB..1MB near EOF to parse MKV Cues / MP4 moov)
+        // Smart TV DLNA players (Samsung Tizen, Samsung Orsay, LG webOS, Sony) and ExoPlayer often issue
+        // a bounded tail/header Range probe (e.g. 64KB..16MB near EOF to parse MKV Cues / MP4 moov)
         // in parallel with their primary open-ended video stream. Do NOT kill the primary
-        // stream socket when serving a small bounded metadata probe!
-        val isParallelBoundedProbe = hasRangeHeader &&
-            totalLength <= PARALLEL_PROBE_MAX_BYTES &&
-            totalLength < activeSize
+        // stream socket when serving a bounded metadata probe!
+        val activeStreamSock = currentStreamingSocket
+        val hasActiveHeaderStream = activeStreamSock != null &&
+            !activeStreamSock.isClosed &&
+            currentStreamingStartOffset in 0L until FIRST_CHUNK_SIZE &&
+            currentStreamingBytesDelivered.get() <= MAX_PINNED_TAIL_SLICE_BYTES
+
+        val isParallelBoundedProbe = isParallelBoundedProbeRequest(
+            hasRangeHeader = hasRangeHeader,
+            isSuffixRange = isSuffixRange,
+            globalStart = globalStart,
+            requestedEnd = requestedEnd,
+            activeSize = activeSize,
+            isOpenEndedRange = isOpenEndedRange,
+            hasActiveHeaderStream = hasActiveHeaderStream
+        )
 
         val myRequestId: Long
         if (isParallelBoundedProbe) {
             myRequestId = activeRequestId.get()
+            activeProbeSockets.add(socket)
         } else {
-            val oldSocket = currentStreamingSocket
-            currentStreamingSocket = socket
-            if (oldSocket != null && oldSocket != socket && !oldSocket.isClosed) {
+            var oldSocket: Socket? = null
+            var prevPartToRelease = -1
+            var shouldCloseProbes = false
+            synchronized(requestSwapLock) {
+                val prevReqId = activeRequestId.get()
+                oldSocket = currentStreamingSocket
+                currentStreamingSocket = socket
+                currentStreamingStartOffset = globalStart
+                val prevPartFileId = currentStreamingPartFileId
+                val newPartFileId = resolvePart(globalStart.coerceAtLeast(0L) + videoOffset).first
+                currentStreamingPartFileId = newPartFileId
+                if (prevPartFileId > 0 && prevPartFileId != newPartFileId) {
+                    prevPartToRelease = prevPartFileId
+                }
+                currentStreamingBytesDelivered.set(0L)
+                myRequestId = activeRequestId.incrementAndGet()
+                shouldCloseProbes = prevReqId > 0L
+            }
+            if (prevPartToRelease > 0) {
+                maybeReleaseInactivePinnedPartSlot(prevPartToRelease)
+            }
+            if (oldSocket != null && oldSocket !== socket && !oldSocket!!.isClosed) {
                 try {
-                    oldSocket.close()
+                    oldSocket!!.close()
                 } catch (_: Exception) {}
             }
-            myRequestId = activeRequestId.incrementAndGet()
+            if (shouldCloseProbes) {
+                closeActiveProbeSockets()
+            }
         }
 
         val reqStartTime = System.currentTimeMillis()
@@ -2151,6 +2544,7 @@ class LocalStreamServer(
             out.write(header.toByteArray(StandardCharsets.US_ASCII))
             out.flush()
         } catch (e: Exception) {
+            if (isParallelBoundedProbe) activeProbeSockets.remove(socket)
             Log.d(TAG, "Socket closed before writing header: ${e.message}")
             com.cineflix.android.util.ErrorLogCollector.log(TAG, "Req #$myRequestId closed before header: ${e.message}")
             return
@@ -2164,7 +2558,12 @@ class LocalStreamServer(
 
         fun shouldContinue(): Boolean {
             if (!isRunning || streamStopped.get()) return false
-            return isParallelBoundedProbe || (myRequestId == activeRequestId.get())
+            val currentActiveId = activeRequestId.get()
+            return if (isParallelBoundedProbe) {
+                if (myRequestId == 0L) currentActiveId <= 1L else currentActiveId == myRequestId
+            } else {
+                myRequestId == currentActiveId
+            }
         }
 
         fun fetchLogicalSlice(pos: Long, targetChunkSize: Long): PrefetchedSlice? {
@@ -2216,35 +2615,50 @@ class LocalStreamServer(
             val maxCanReadFromPart = minOf(remainingInRequest, availableInPart)
             if (maxCanReadFromPart <= 0L || !shouldContinue()) return null
 
-            val bytesToReadThisRound = minOf(targetChunkSize, maxCanReadFromPart)
-
             // Align offset to 128KB (131072 bytes) as required by Telegram TDLib
             val alignedOffset = localOffset - (localOffset % ALIGNMENT)
             val offsetInsideBlock = (localOffset - alignedOffset).toInt()
+            val bytesToReadThisRound = clampPayloadCountForCacheBudget(
+                minOf(targetChunkSize, maxCanReadFromPart),
+                offsetInsideBlock
+            )
             val neededBytes = offsetInsideBlock + bytesToReadThisRound
             val blocks = (neededBytes + ALIGNMENT - 1) / ALIGNMENT
             val fetchSize = min(blocks * ALIGNMENT, partSize - alignedOffset)
             if (fetchSize <= offsetInsideBlock) return null
 
+            val requestPartLimit = localOffset + maxCanReadFromPart
+            val effectiveSizeHint = minOf(partSize, ((requestPartLimit + ALIGNMENT - 1) / ALIGNMENT) * ALIGNMENT)
+
             var chunk: ByteArray? = null
             var attempts = 0
-            while (attempts < 4 && shouldContinue()) {
-                attempts++
-                chunk = engine.readBoundedVideoRange(
-                    fileId = partFileId,
-                    offset = alignedOffset,
-                    count = fetchSize,
-                    isCancelled = { !shouldContinue() }
-                )
-                if (chunk != null && chunk.size > offsetInsideBlock) {
-                    break
+            if (isParallelBoundedProbe) {
+                activeBoundedProbeCount.incrementAndGet()
+            }
+            try {
+                while (attempts < 4 && shouldContinue()) {
+                    attempts++
+                    chunk = readBoundedRange(
+                        fileId = partFileId,
+                        offset = alignedOffset,
+                        count = fetchSize,
+                        isCancelled = { !shouldContinue() },
+                        fileSizeHint = effectiveSizeHint
+                    )
+                    if (chunk != null && chunk.size > offsetInsideBlock) {
+                        break
+                    }
+                    if (!shouldContinue()) break
+                    try {
+                        Thread.sleep(80L * attempts)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        break
+                    }
                 }
-                if (!shouldContinue()) break
-                try {
-                    Thread.sleep(80L * attempts)
-                } catch (_: InterruptedException) {
-                    Thread.currentThread().interrupt()
-                    break
+            } finally {
+                if (isParallelBoundedProbe) {
+                    activeBoundedProbeCount.decrementAndGet()
                 }
             }
 
@@ -2269,15 +2683,15 @@ class LocalStreamServer(
             val sliceSize = sliceEnd - offsetInsideBlock
             if (sliceSize <= 0) return null
 
-            // Pin first 512 KB header prefix & last <=4 MB EOF <Cues> slice in RAM for 0ms Smart TV track-switch reloads
+            // Pin first 512 KB header prefix & last <=8 MB EOF <Cues>/moov slice in RAM for 0ms reloads
             if (pos == 0L) {
                 val cap = minOf(sliceSize, FIRST_CHUNK_SIZE.toInt())
                 val prevHead = cachedHeadPrefix
                 if (prevHead == null || cap > prevHead.size) {
                     cachedHeadPrefix = chunk.copyOfRange(offsetInsideBlock, offsetInsideBlock + cap)
                 }
-            } else if (pos >= maxOf(0L, activeSize - PARALLEL_PROBE_MAX_BYTES) &&
-                sliceSize <= PARALLEL_PROBE_MAX_BYTES.toInt()
+            } else if (pos >= maxOf(0L, activeSize - MAX_PINNED_TAIL_SLICE_BYTES) &&
+                sliceSize <= MAX_PINNED_TAIL_SLICE_BYTES.toInt()
             ) {
                 val prevTail = cachedTailSlice
                 if (prevTail == null ||
@@ -2288,6 +2702,19 @@ class LocalStreamServer(
                         startOffset = pos,
                         bytes = chunk.copyOfRange(offsetInsideBlock, offsetInsideBlock + sliceSize)
                     )
+                    if (pos + sliceSize == activeSize) {
+                        maybeReleaseInactivePinnedPartSlot(partFileId)
+                    }
+                }
+            }
+
+            if (!isParallelBoundedProbe) {
+                val prevPart = currentStreamingPartFileId
+                if (partFileId > 0 && partFileId != prevPart) {
+                    currentStreamingPartFileId = partFileId
+                    if (prevPart > 0) {
+                        maybeReleaseInactivePinnedPartSlot(prevPart)
+                    }
                 }
             }
 
@@ -2354,12 +2781,16 @@ class LocalStreamServer(
                     val step = minOf(SOCKET_WRITE_SLICE_BYTES, writeLen - written)
                     out.write(writeBuf, writeStart + written, step)
                     written += step
-                    if (isRemoteCastRoute && !isParallelBoundedProbe) {
-                        recordRemoteMediaBytesSent(step)
+                    if (!isParallelBoundedProbe) {
+                        currentStreamingBytesDelivered.addAndGet(step.toLong())
+                        if (isRemoteCastRoute) {
+                            recordRemoteMediaBytesSent(step)
+                        }
                     }
                 }
                 out.flush()
             } catch (e: Exception) {
+                streamStopped.set(true)
                 Log.d(TAG, "Client socket closed during stream: ${e.message}")
                 com.cineflix.android.util.ErrorLogCollector.log(
                     TAG,
@@ -2380,10 +2811,9 @@ class LocalStreamServer(
             isFirstChunk = false
 
             if (!slice.fromRamFastPath) {
-                bytesStreamedSinceGc += slice.length
-                if (bytesStreamedSinceGc >= STORAGE_SAMPLE_BYTES) {
-                    bytesStreamedSinceGc = 0L
-                    engine.logStreamStorage("delivered fileId=${slice.partFileId} offset=$currentPos")
+                val streamed = bytesStreamedSinceGc.addAndGet(slice.length.toLong())
+                if (streamed >= STORAGE_SAMPLE_BYTES && bytesStreamedSinceGc.compareAndSet(streamed, 0L)) {
+                    engine?.logStreamStorage("delivered fileId=${slice.partFileId} offset=$currentPos")
                 }
             }
             return true
@@ -2394,26 +2824,49 @@ class LocalStreamServer(
         var queuedBytes = 0L
         var producerDone = false
 
-        if (isParallelBoundedProbe) {
-            activeBoundedProbeCount.incrementAndGet()
-        }
-
         try {
             if (isParallelBoundedProbe) {
+                val existingTail = cachedTailSlice
+                val shouldAssembleTailCache = globalStart >= maxOf(0L, activeSize - MAX_PINNED_TAIL_SLICE_BYTES) &&
+                    totalLength in 1..MAX_PINNED_TAIL_SLICE_BYTES &&
+                    (existingTail == null || totalLength.toInt() > existingTail.bytes.size)
+                val assembledTail = if (shouldAssembleTailCache) {
+                    java.io.ByteArrayOutputStream(minOf(totalLength.toInt(), FIRST_CHUNK_SIZE.toInt()))
+                } else {
+                    null
+                }
+                var probeStep = 0
                 while (currentPos <= requestedEnd && shouldContinue()) {
-                    val slice = fetchLogicalSlice(currentPos, PROBE_CHUNK_SIZE)
+                    val probeSliceTarget = when {
+                        totalLength <= PROBE_CHUNK_SIZE -> PROBE_CHUNK_SIZE
+                        probeStep == 0 && isOpenEndedRange -> FIRST_CHUNK_SIZE
+                        probeStep == 1 && isOpenEndedRange -> SECOND_CHUNK_SIZE
+                        totalLength <= SECOND_CHUNK_SIZE -> SECOND_CHUNK_SIZE
+                        else -> STREAM_CHUNK_SIZE
+                    }
+                    val slice = fetchLogicalSlice(currentPos, probeSliceTarget)
                     if (slice == null) {
                         if (!shouldContinue()) {
                             com.cineflix.android.util.ErrorLogCollector.log(TAG, "Req #$myRequestId superseded after fetch at pos=$currentPos")
                         }
                         break
                     }
+                    if (assembledTail != null && assembledTail.size().toLong() + slice.length <= totalLength) {
+                        assembledTail.write(slice.buffer, slice.offset, slice.length)
+                    }
                     if (!writeSliceToSocket(slice)) break
+                    probeStep++
+                }
+                if (assembledTail != null && assembledTail.size().toLong() == totalLength) {
+                    cachedTailSlice = TailCacheSlice(startOffset = globalStart, bytes = assembledTail.toByteArray())
+                    val (tailPartFileId, _) = resolvePart(requestedEnd.coerceAtLeast(0L) + videoOffset)
+                    maybeReleaseInactivePinnedPartSlot(tailPartFileId)
                 }
             } else {
                 // Step 1: Deliver initial frame / RAM-pinned header synchronously for 0ms startup latency.
                 // When a remote Cast/Smart TV seeks past the header (currentPos >= 512 KB), deliver a full 2 MB
                 // initial cushion in a single TDLib call so the TV buffer does not run dry while the 4 MB prefetcher starts.
+                var initialStepFailed = false
                 while (currentPos <= requestedEnd && shouldContinue()) {
                     val headMem = cachedHeadPrefix
                     val canServeHeadFromRam = headMem != null && currentPos < headMem.size
@@ -2428,24 +2881,35 @@ class LocalStreamServer(
                         if (!shouldContinue()) {
                             com.cineflix.android.util.ErrorLogCollector.log(TAG, "Req #$myRequestId superseded after fetch at pos=$currentPos")
                         }
+                        initialStepFailed = true
                         break
                     }
-                    if (!writeSliceToSocket(slice)) break
+                    if (!writeSliceToSocket(slice)) {
+                        initialStepFailed = true
+                        break
+                    }
+                }
+                if (initialStepFailed) {
+                    return
                 }
 
                 // Step 2: Header-Settle Guard
                 // When a player opens a connection at offset 0..512KB to inspect EBML <Tracks>, it almost always
                 // sends a parallel <Cues> EOF probe or a resume-seek request within 100-175ms. Waiting briefly
                 // here avoids locking BoundedVideoCache for 1.1s on a dead 0- header connection.
+                // Skip the 180ms settle sleep when ExoPlayer has already probed <Cues>/moov into cachedTailSlice
+                // and re-connected past byte 0 to start real playback.
                 if (globalStart < FIRST_CHUNK_SIZE && currentPos <= FIRST_CHUNK_SIZE && currentPos <= requestedEnd && shouldContinue()) {
-                    var settleWaitMs = 0L
-                    while (settleWaitMs < 180L && shouldContinue()) {
-                        try {
-                            Thread.sleep(15L)
-                            settleWaitMs += 15L
-                        } catch (_: InterruptedException) {
-                            Thread.currentThread().interrupt()
-                            break
+                    if (globalStart == 0L || cachedTailSlice == null) {
+                        var settleWaitMs = 0L
+                        while (settleWaitMs < 180L && shouldContinue()) {
+                            try {
+                                Thread.sleep(15L)
+                                settleWaitMs += 15L
+                            } catch (_: InterruptedException) {
+                                Thread.currentThread().interrupt()
+                                break
+                            }
                         }
                     }
                     var probeWaitMs = 0L
@@ -2460,17 +2924,23 @@ class LocalStreamServer(
                     }
                 }
 
-                // Step 3: Asynchronous Read-Ahead Producer + Consumer Pipeline
-                // Uses 16 MB / 4 MB chunks for Wi-Fi Cast/DLNA resilience, and a lean 2-4 MB double-buffer
-                // on local 127.0.0.1 loopback (where ExoPlayer already maintains its own DefaultLoadControl buffer).
-                val effectiveMaxPrefetchBytes = if (isRemoteCastRoute) {
-                    MAX_PREFETCH_BUFFER_BYTES
-                } else {
-                    localPrefetchBufferBytes.coerceIn(STREAM_CHUNK_SIZE, MAX_PREFETCH_BUFFER_BYTES)
-                }
+                // Step 3: Universal Asynchronous Read-Ahead Producer + Consumer Pipeline
+                // Applies across ALL single-part and multipart videos of any size:
+                //  - 16 MB buffer / 4 MB chunks for Wi-Fi Cast/DLNA resilience
+                //  - 8 MB double-buffer on >=2 GB RAM devices / 4 MB double-buffer on <=1.65 GB RAM TVs
+                //  - Fast 1 MB -> 2 MB -> 4 MB chunk ramp bounded strictly by remaining bytes
+                val remainingStreamBytes = (requestedEnd - currentPos) + 1L
+                val effectiveMaxPrefetchBytes = computeEffectivePrefetchBufferBytes(
+                    isRemoteCastRoute = isRemoteCastRoute,
+                    localPrefetchBufferBytes = localPrefetchBufferBytes,
+                    remainingStreamBytes = remainingStreamBytes
+                )
                 if (currentPos <= requestedEnd && shouldContinue()) {
                     val initialPrefetchStart = currentPos
-                    executor.execute {
+                    val exec = executor
+                    if (!isRunning || exec.isShutdown) return
+                    try {
+                    exec.execute {
                         var prefetchPos = initialPrefetchStart
                         var prefetchStep = 0
                         try {
@@ -2529,11 +2999,15 @@ class LocalStreamServer(
                                 }
                                 if (!shouldContinue()) break
 
-                                val chunkTarget = if (isRemoteCastRoute) {
-                                    STEADY_PREFETCH_CHUNK_SIZE
-                                } else {
-                                    STREAM_CHUNK_SIZE
-                                }
+                                val remainingToEnd = (requestedEnd - prefetchPos) + 1L
+                                val chunkTarget = computePrefetchChunkTarget(
+                                    isRemoteCastRoute = isRemoteCastRoute,
+                                    prefetchStep = prefetchStep,
+                                    remainingBytes = remainingToEnd,
+                                    cacheReadAheadBytes = currentCacheReadAheadBytes(),
+                                    cacheLimitBytes = currentCacheLimitBytes()
+                                )
+                                if (chunkTarget <= 0L) break
                                 val slice = fetchLogicalSlice(prefetchPos, chunkTarget) ?: break
                                 prefetchPos += slice.length
                                 prefetchStep++
@@ -2588,6 +3062,9 @@ class LocalStreamServer(
                             break
                         }
                     }
+                    } catch (_: java.util.concurrent.RejectedExecutionException) {
+                        return
+                    }
                 } else if (!shouldContinue()) {
                     com.cineflix.android.util.ErrorLogCollector.log(TAG, "Req #$myRequestId superseded before fetch at pos=$currentPos")
                 }
@@ -2595,7 +3072,7 @@ class LocalStreamServer(
         } finally {
             streamStopped.set(true)
             if (isParallelBoundedProbe) {
-                activeBoundedProbeCount.decrementAndGet()
+                activeProbeSockets.remove(socket)
             }
             synchronized(prefetchLock) {
                 prefetchQueue.clear()
@@ -2604,6 +3081,7 @@ class LocalStreamServer(
             }
             if (!isParallelBoundedProbe && currentStreamingSocket == socket) {
                 currentStreamingSocket = null
+                currentStreamingStartOffset = -1L
             }
         }
     }
@@ -2647,7 +3125,7 @@ class LocalStreamServer(
     }
 
     private fun parseRange(rangeHeader: String, totalSize: Long): Pair<Long, Long>? {
-        if (!rangeHeader.startsWith("bytes=", ignoreCase = true)) return null
+        if (totalSize <= 0L || !rangeHeader.startsWith("bytes=", ignoreCase = true)) return null
         val clean = rangeHeader.substringAfter("=").trim().substringBefore(",")
         val dashIdx = clean.indexOf('-')
         if (dashIdx < 0) return null
@@ -2658,13 +3136,17 @@ class LocalStreamServer(
         if (startStr.isEmpty()) {
             // Suffix range: bytes=-500000 (last 500000 bytes)
             val suffix = endStr.toLongOrNull() ?: return null
+            if (suffix <= 0L) return null
             val start = maxOf(0L, totalSize - suffix)
             return Pair(start, totalSize - 1)
         }
 
         val start = startStr.toLongOrNull() ?: return null
+        if (start < 0L || start >= totalSize) return null
         val end = if (endStr.isNotBlank()) {
-            endStr.toLongOrNull() ?: (totalSize - 1)
+            val parsedEnd = endStr.toLongOrNull() ?: return null
+            if (parsedEnd < start) return null
+            parsedEnd
         } else {
             totalSize - 1
         }

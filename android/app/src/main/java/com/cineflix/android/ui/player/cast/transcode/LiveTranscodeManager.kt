@@ -80,6 +80,14 @@ class LiveTranscodeManager(
         private const val DEFAULT_AAC_BITRATE = 192_000
         private const val DEFAULT_H264_1080P_BITRATE = 3_800_000
         private const val DEFAULT_H264_720P_BITRATE = 2_800_000
+        private const val MODERN_H264_1080P_BITRATE = 7_000_000
+        private const val MODERN_H264_720P_BITRATE = 4_500_000
+
+        /**
+         * Source streams above ~18.5 Mbps (e.g. 25–60 Mbps Blu-ray Remuxes) saturate 2.4/5 GHz TV Wi-Fi
+         * if sent via `PASSTHROUGH_H264`; transcode them on the phone's GPU to smooth `6–8 Mbps` 1080p H.264.
+         */
+        const val HIGH_CAST_WIFI_BITRATE_THRESHOLD_BPS = 18_500_000L
 
         /**
          * Largest 188-byte aligned MPEG-TS byte size that fits in a signed 32-bit integer (`<= INT32_MAX`),
@@ -87,11 +95,43 @@ class LiveTranscodeManager(
          */
         const val MAX_SAFE_32BIT_TS_SIZE_BYTES = 2_147_483_392L // 11,422,784 * 188 bytes
 
-        fun computeTargetVideoBitrateBps(durationHintMs: Long, is1080p: Boolean = true): Int {
+        /**
+         * 64-bit aligned virtual TS ceiling (~24 GB) for modern Smart TVs (`isOrsayTv == false`) so
+         * `6–8 Mbps` 1080p transcodes of 2.5–4h movies never hit premature HTTP `Content-Length` EOF at 2.14 GB.
+         */
+        const val MAX_MODERN_LIVE_TS_SIZE_BYTES = 25_769_803_704L // 137,073,424 * 188 bytes (~24 GB)
+        private const val DEFAULT_MODERN_UNKNOWN_DUR_TS_SIZE_BYTES = 8_589_934_524L // 45,691,141 * 188 bytes (~8 GB)
+
+        fun computeTargetVideoBitrateBps(durationHintMs: Long, is1080p: Boolean = true): Int =
+            computeTargetVideoBitrateBps(
+                durationHintMs = durationHintMs,
+                is1080p = is1080p,
+                isOrsayTv = true,
+                sourceBitrateBps = 0L
+            )
+
+        fun computeTargetVideoBitrateBps(
+            durationHintMs: Long,
+            is1080p: Boolean,
+            isOrsayTv: Boolean,
+            sourceBitrateBps: Long = 0L
+        ): Int {
+            if (!isOrsayTv) {
+                return if (is1080p) {
+                    when {
+                        sourceBitrateBps >= 30_000_000L -> 7_600_000
+                        sourceBitrateBps >= HIGH_CAST_WIFI_BITRATE_THRESHOLD_BPS -> MODERN_H264_1080P_BITRATE
+                        sourceBitrateBps in 1..6_200_000L -> 6_000_000
+                        else -> MODERN_H264_1080P_BITRATE
+                    }
+                } else {
+                    MODERN_H264_720P_BITRATE
+                }
+            }
             val defaultRate = if (is1080p) DEFAULT_H264_1080P_BITRATE else DEFAULT_H264_720P_BITRATE
             if (durationHintMs <= 0L) return defaultRate
             val durationSec = (durationHintMs / 1000L).coerceAtLeast(60L)
-            // Size target bitrate so the full movie fits within ~1.98 GB (< INT32_MAX) with 13% TS mux overhead
+            // Legacy Orsay only: size target bitrate so full movie fits within ~1.98 GB (< INT32_MAX) with 13% TS overhead
             val maxTotalBytesPerSec = (1_980_000_000L / durationSec).coerceAtLeast(250_000L)
             val maxElemBitsPerSec = ((maxTotalBytesPerSec.toDouble() / 1.13) * 8.0).toLong()
             val maxVideoBps = (maxElemBitsPerSec - DEFAULT_AAC_BITRATE).toInt()
@@ -99,13 +139,30 @@ class LiveTranscodeManager(
             return maxVideoBps.coerceIn(minFloor, defaultRate)
         }
 
-        fun computeVirtualLiveTsSizeBytes(remainingDurationMs: Long, is1080p: Boolean = true): Long {
-            if (remainingDurationMs <= 0L) return MAX_SAFE_32BIT_TS_SIZE_BYTES
+        fun computeVirtualLiveTsSizeBytes(remainingDurationMs: Long, is1080p: Boolean = true): Long =
+            computeVirtualLiveTsSizeBytes(
+                remainingDurationMs = remainingDurationMs,
+                is1080p = is1080p,
+                isOrsayTv = true,
+                sourceBitrateBps = 0L
+            )
+
+        fun computeVirtualLiveTsSizeBytes(
+            remainingDurationMs: Long,
+            is1080p: Boolean,
+            isOrsayTv: Boolean,
+            sourceBitrateBps: Long = 0L
+        ): Long {
+            val maxCap = if (isOrsayTv) MAX_SAFE_32BIT_TS_SIZE_BYTES else MAX_MODERN_LIVE_TS_SIZE_BYTES
+            if (remainingDurationMs <= 0L) {
+                return if (isOrsayTv) MAX_SAFE_32BIT_TS_SIZE_BYTES else DEFAULT_MODERN_UNKNOWN_DUR_TS_SIZE_BYTES
+            }
             val remSec = (remainingDurationMs / 1000.0).coerceAtLeast(30.0)
-            val videoBps = computeTargetVideoBitrateBps(remainingDurationMs, is1080p)
+            val videoBps = computeTargetVideoBitrateBps(remainingDurationMs, is1080p, isOrsayTv, sourceBitrateBps)
             val expectedBytesPerSec = ((videoBps + DEFAULT_AAC_BITRATE) / 8.0) * 1.13
-            val rawBytes = (remSec * expectedBytesPerSec).toLong()
-            val clamped = rawBytes.coerceIn(16L * 1024L * 1024L, MAX_SAFE_32BIT_TS_SIZE_BYTES)
+            val safetyHeadroom = if (isOrsayTv) 1.0 else 1.25
+            val rawBytes = (remSec * expectedBytesPerSec * safetyHeadroom).toLong()
+            val clamped = rawBytes.coerceIn(16L * 1024L * 1024L, maxCap)
             return (clamped / MpegTsMuxer.TS_PACKET_SIZE) * MpegTsMuxer.TS_PACKET_SIZE
         }
     }
@@ -120,7 +177,9 @@ class LiveTranscodeManager(
         val forceVideoTranscode: Boolean,
         val baseByteOffset: Long = 0L,
         val tsPtsOffsetMs: Long = 0L,
-        val durationHintMs: Long = 0L
+        val durationHintMs: Long = 0L,
+        val isOrsayTv: Boolean = false,
+        val sourceBitrateBps: Long = 0L
     )
 
     private val sessionLock = Any()
@@ -242,6 +301,7 @@ class LiveTranscodeSession(
             spec.subtitleMode == other.subtitleMode &&
             spec.subtitleOrdinal == other.subtitleOrdinal &&
             spec.subtitleTrackNumber == other.subtitleTrackNumber &&
+            spec.isOrsayTv == other.isOrsayTv &&
             (!other.forceVideoTranscode || spec.forceVideoTranscode)
     }
 
@@ -689,7 +749,8 @@ class LiveTranscodeSession(
     }
 
     /**
-     * Zero-TCP direct in-process `DataSource` backed by `LocalStreamServer` + `1 MB` read-ahead buffer.
+     * Zero-TCP direct in-process `DataSource` backed by `LocalStreamServer` + `2 MB` read-ahead buffer
+     * so `BoundedVideoCache` (`>= 512 KB` threshold) activates continuous TDLib read-ahead pipelining.
      */
     private inner class DirectServerDataSource : BaseDataSource(/* isNetwork = */ false) {
         private var currentUri: Uri? = null
@@ -697,7 +758,7 @@ class LiveTranscodeSession(
         private var bytesRemaining: Long = 0L
         private var opened = false
 
-        private val readAheadBuf = ByteArray(256 * 1024) // 256 KB read-ahead slice (fits inside 512 KB RAM head cache!)
+        private val readAheadBuf = ByteArray(2 * 1024 * 1024) // 2 MB read-ahead slice (activates TDLib continuous prefetch!)
         private var bufLogicalStart = -1L
         private var bufValidLen = 0
 
@@ -931,6 +992,7 @@ class LiveTranscodeSession(
         var hwVideoDecoder: MediaCodec? = null
         var ffmpegVideoDecoder: CineflixFfmpegVideoDecoder? = null
         var videoEncoder: MediaCodec? = null
+        var encInputSurface: android.view.Surface? = null
         var eglSurface: EglTranscodeSurface? = null
         var ffmpegAudioDecoder: CineflixFfmpegAudioDecoder? = null
         var hwAudioDecoder: MediaCodec? = null
@@ -1113,29 +1175,56 @@ class LiveTranscodeSession(
 
             // 5. Decide Video Path: 0-GPU H.264 Passthrough vs Full Hardware VPU -> H.264 1080p Transcode
             val wantBurnSubtitles = selectedSubtitleTrack != null
+            val containerBitrateBps = when {
+                spec.sourceBitrateBps > 0L -> spec.sourceBitrateBps
+                effectiveDurationUs >= 10_000_000L ->
+                    ((totalFileSize.toDouble() * 8_000_000.0) / effectiveDurationUs.toDouble()).toLong()
+                else -> 0L
+            }
+            val fmtBitrateBps = (videoFormat?.bitrate ?: -1).toLong().coerceAtLeast(0L)
+            val effectiveSourceBitrateBps = max(containerBitrateBps, fmtBitrateBps)
+            val exceedsSafeCastWifiBitrate =
+                effectiveSourceBitrateBps >= LiveTranscodeManager.HIGH_CAST_WIFI_BITRATE_THRESHOLD_BPS
+
             val is8BitH264Le1080p = videoFormat != null &&
                 videoFormat.sampleMimeType == MimeTypes.VIDEO_H264 &&
                 (videoFormat.width <= 0 || videoFormat.width <= 1920) &&
                 (videoFormat.height <= 0 || videoFormat.height <= 1088) &&
                 !isUnsupportedPassthroughAvcProfile(videoFormat)
 
-            val transcodeVideoToH264 = hasVideo && (spec.forceVideoTranscode || wantBurnSubtitles || !is8BitH264Le1080p)
+            val transcodeVideoToH264 = hasVideo && (
+                spec.forceVideoTranscode ||
+                    wantBurnSubtitles ||
+                    !is8BitH264Le1080p ||
+                    exceedsSafeCastWifiBitrate
+                )
 
             Log.i(
                 TAG,
-                "🎬 LiveTranscoder starting: video=${videoFormat?.sampleMimeType} (${videoFormat?.width}x${videoFormat?.height}) " +
-                "mode=${if (transcodeVideoToH264) "HW_TRANSCODE_H264" else "PASSTHROUGH_H264"}, " +
+                "🎬 LiveTranscoder starting: video=${videoFormat?.sampleMimeType} (${videoFormat?.width}x${videoFormat?.height}, srcMbps=${effectiveSourceBitrateBps / 1_000_000}) " +
+                "mode=${if (transcodeVideoToH264) "HW_TRANSCODE_H264" else "PASSTHROUGH_H264"} (orsay=${spec.isOrsayTv}), " +
                 "audio=${audioFormat?.sampleMimeType} (${audioFormat?.channelCount}ch @ ${audioFormat?.sampleRate}Hz, lang=${audioFormat?.language}), " +
                 "subBurn=${selectedSubtitleTrack?.format?.language ?: "OFF"}"
             )
 
             // 6. Initialize Video Pipeline
             var passthroughAvcConfig = H264NalConverter.AvcConfig(emptyList(), emptyList(), 4)
+            val videoMime = videoFormat?.sampleMimeType
+            val needsAnnexBConversion = videoMime == MimeTypes.VIDEO_H264 ||
+                videoMime == MimeTypes.VIDEO_H265 ||
+                videoMime == MimeTypes.VIDEO_DOLBY_VISION
+            var decoderNalLengthSize = 4
             var encoderSpsList: List<ByteArray> = emptyList()
             var encoderPpsList: List<ByteArray> = emptyList()
 
             if (hasVideo && videoFormat != null) {
-                passthroughAvcConfig = H264NalConverter.parseInitializationData(videoFormat.initializationData)
+                if (videoMime == MimeTypes.VIDEO_H264) {
+                    passthroughAvcConfig = H264NalConverter.parseInitializationData(videoFormat.initializationData)
+                    decoderNalLengthSize = passthroughAvcConfig.nalLengthSize
+                } else if (videoMime == MimeTypes.VIDEO_H265 || videoMime == MimeTypes.VIDEO_DOLBY_VISION) {
+                    val hvcC = videoFormat.initializationData.firstOrNull { it.size >= 23 && (it[0].toInt() and 0xFF) == 1 }
+                    decoderNalLengthSize = if (hvcC != null) ((hvcC[21].toInt() and 0x03) + 1) else 4
+                }
                 if (transcodeVideoToH264) {
                     val (outW, outH) = EglTranscodeSurface.computeSafeH264Dimensions(
                         srcWidth = videoFormat.width,
@@ -1152,13 +1241,19 @@ class LiveTranscodeSession(
                     val targetFps = min(30, srcFps.roundToInt().coerceAtLeast(24))
                     val is1080pOut = outW > 1280 || outH > 720
                     val remDurMs = max(0L, (effectiveDurationUs / 1000L) - spec.startPositionMs.coerceAtLeast(0L))
-                    val targetBitrate = LiveTranscodeManager.computeTargetVideoBitrateBps(remDurMs, is1080pOut)
+                    val targetBitrate = LiveTranscodeManager.computeTargetVideoBitrateBps(
+                        durationHintMs = remDurMs,
+                        is1080p = is1080pOut,
+                        isOrsayTv = spec.isOrsayTv,
+                        sourceBitrateBps = effectiveSourceBitrateBps
+                    )
 
                     videoEncoder = createConfiguredH264SurfaceEncoder(outW, outH, targetBitrate, targetFps)
-                    val encInputSurface = videoEncoder.createInputSurface()
+                    val createdSurface = videoEncoder.createInputSurface()
+                    encInputSurface = createdSurface
                     videoEncoder.start()
 
-                    eglSurface = EglTranscodeSurface(encInputSurface, outW, outH)
+                    eglSurface = EglTranscodeSurface(createdSurface, outW, outH)
 
                     // Primary: Hardware MediaCodec video decoder -> GPU EglTranscodeSurface
                     // Fallback: Bundled NextLib FFmpeg software video decoder -> GPU EglTranscodeSurface
@@ -1508,12 +1603,22 @@ class LiveTranscodeSession(
                                 val inIdx = hwDec.dequeueInputBuffer(0L)
                                 if (inIdx < 0) break
                                 val sample = videoQueue.pollFirst()!!
-                                val annexBInput = H264NalConverter.toAnnexB(sample.data, passthroughAvcConfig.nalLengthSize)
+                                val decoderPayload = if (needsAnnexBConversion) {
+                                    H264NalConverter.toAnnexB(sample.data, decoderNalLengthSize)
+                                } else {
+                                    sample.data
+                                }
                                 val inBuf = hwDec.getInputBuffer(inIdx)!!
                                 inBuf.clear()
-                                inBuf.put(annexBInput)
+                                if (decoderPayload.size > inBuf.remaining()) {
+                                    Log.w(TAG, "⚠️ Skipping oversized video sample (${decoderPayload.size} > ${inBuf.remaining()} bytes)")
+                                    hwDec.queueInputBuffer(inIdx, 0, 0, sample.timeUs, 0)
+                                    didWork = true
+                                    continue
+                                }
+                                inBuf.put(decoderPayload)
                                 val flags = if (sample.isKeyFrame) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-                                hwDec.queueInputBuffer(inIdx, 0, annexBInput.size, sample.timeUs, flags)
+                                hwDec.queueInputBuffer(inIdx, 0, decoderPayload.size, sample.timeUs, flags)
                                 didWork = true
                             }
                             if (!videoDecoderInputEos && extractorEof && videoQueue.isEmpty()) {
@@ -1675,6 +1780,12 @@ class LiveTranscodeSession(
                                 val sample = audioQueue.pollFirst()!!
                                 val inBuf = hwAud.getInputBuffer(inIdx)!!
                                 inBuf.clear()
+                                if (sample.data.size > inBuf.remaining()) {
+                                    Log.w(TAG, "⚠️ Skipping oversized audio sample (${sample.data.size} > ${inBuf.remaining()} bytes)")
+                                    hwAud.queueInputBuffer(inIdx, 0, 0, sample.timeUs, 0)
+                                    didWork = true
+                                    continue
+                                }
                                 inBuf.put(sample.data)
                                 hwAud.queueInputBuffer(inIdx, 0, sample.data.size, sample.timeUs, 0)
                                 didWork = true
@@ -1794,8 +1905,9 @@ class LiveTranscodeSession(
             try { extractor?.release() } catch (_: Throwable) {}
             hwVideoDecoder?.let { safeReleaseCodec(it) }
             ffmpegVideoDecoder?.release()
-            videoEncoder?.let { safeReleaseCodec(it) }
             eglSurface?.release()
+            try { encInputSurface?.release() } catch (_: Throwable) {}
+            videoEncoder?.let { safeReleaseCodec(it) }
             ffmpegAudioDecoder?.release()
             hwAudioDecoder?.let { safeReleaseCodec(it) }
             aacEncoder?.let { safeReleaseCodec(it) }

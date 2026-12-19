@@ -19,8 +19,16 @@
          as required (because MainActivity has no fixed screenOrientation), causing install failure. -->
     <uses-feature android:name="android.hardware.screen.portrait" android:required="false" />
 
+    <!-- Android 11+ package visibility for native 1-tap Telegram deep links (tg://login) -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="tg" />
+        </intent>
+    </queries>
+
     <application
-        android:allowBackup="true"
+        android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
         android:label="Cineflix"
         android:roundIcon="@mipmap/ic_launcher_round"

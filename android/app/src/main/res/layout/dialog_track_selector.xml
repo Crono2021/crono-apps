@@ -116,8 +116,10 @@
                     android:textColor="#A78BFA"
                     android:textSize="10sp"
                     android:textStyle="bold"
-                    android:paddingHorizontal="6dp"
-                    android:paddingVertical="2dp"
+                    android:paddingStart="6dp"
+                    android:paddingEnd="6dp"
+                    android:paddingTop="2dp"
+                    android:paddingBottom="2dp"
                     android:background="#25000000" />
             </LinearLayout>
 
@@ -198,8 +200,10 @@
             android:textSize="14sp"
             android:textStyle="bold"
             android:gravity="center"
-            android:paddingHorizontal="24dp"
-            android:paddingVertical="10dp"
+            android:paddingStart="24dp"
+            android:paddingEnd="24dp"
+            android:paddingTop="10dp"
+            android:paddingBottom="10dp"
             android:focusable="true"
             android:clickable="true"
             android:background="@drawable/bg_tv_button_selector" />

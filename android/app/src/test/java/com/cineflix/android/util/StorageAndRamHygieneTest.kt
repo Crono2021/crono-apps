@@ -736,4 +736,328 @@ class StorageAndRamHygieneTest {
         assertFalse(refused)
         assertTrue(liveCacheAfterInit.exists())
     }
+
+    @Test
+    fun tdlibPartialRangeTempPurgeCheck_neverMisreportsEmptyLocalPathWhenDownloadedBytesRemain() {
+        // Regression test for tdlib_files/temp/<id> leak: in partial range streaming, TDLib keeps
+        // localPath == "" until 100% completion while downloadedSize holds MBs/GBs in temp/!
+        assertFalse(
+            "Partial range file in tdlib_files/temp/ with downloadedSize > 0 must NOT be considered purged",
+            com.cineflix.android.TelegramEngine.isLocalFileFullyPurged(
+                isDownloadingActive = false,
+                downloadedSize = 33_554_432L,
+                downloadedPrefixSize = 2_097_152L,
+                localPath = "",
+                pathExistsOnDisk = false
+            )
+        )
+        assertFalse(
+            "Active download must NOT be considered purged even if 0 bytes written yet",
+            com.cineflix.android.TelegramEngine.isLocalFileFullyPurged(
+                isDownloadingActive = true,
+                downloadedSize = 0L,
+                downloadedPrefixSize = 0L,
+                localPath = "",
+                pathExistsOnDisk = false
+            )
+        )
+        assertFalse(
+            "Completed file still present at localPath must NOT be considered purged",
+            com.cineflix.android.TelegramEngine.isLocalFileFullyPurged(
+                isDownloadingActive = false,
+                downloadedSize = 0L,
+                downloadedPrefixSize = 0L,
+                localPath = "/data/user/0/com.cineflix.android/cache/tdlib_files/videos/part1.mkv",
+                pathExistsOnDisk = true
+            )
+        )
+        assertTrue(
+            "Idle file with 0 downloaded bytes and no local file on disk IS confirmed purged",
+            com.cineflix.android.TelegramEngine.isLocalFileFullyPurged(
+                isDownloadingActive = false,
+                downloadedSize = 0L,
+                downloadedPrefixSize = 0L,
+                localPath = "",
+                pathExistsOnDisk = false
+            )
+        )
+    }
+
+    @Test
+    fun preWebViewPurgeCheckAndFullStorageAccounting_coverAllAppDirectoriesAnd4kRebufferMath() {
+        val dataDir = tempFolder.newFolder("app_data_full")
+        val cacheDir = tempFolder.newFolder("cache_full")
+        val extDownloads = tempFolder.newFolder("ext_downloads")
+
+        writeSizedFile(File(dataDir, "files/tdlib_data/td.binlog"), 4_000)
+        writeSizedFile(File(dataDir, "files/tdlib_data_alt/td.binlog"), 3_000)
+        writeSizedFile(File(dataDir, "code_cache/oat_compiled.dex"), 10_000)
+        writeSizedFile(File(dataDir, "databases/androidx_work.db"), 5_000)
+        writeSizedFile(File(dataDir, "no_backup/cast_id"), 1_000)
+        writeSizedFile(File(dataDir, "app_webview/Default/Code Cache/js/v8_bytecode"), 60_000)
+
+        // Pre-WebView check triggers immediately when over quota before WebView(context) starts
+        assertFalse(StorageAndRamHygiene.shouldStagePreWebViewPurge(dataDir, cacheDir, maxCacheBytes = 100_000L))
+        assertTrue(StorageAndRamHygiene.shouldStagePreWebViewPurge(dataDir, cacheDir, maxCacheBytes = 30_000L))
+
+        val report = StorageAndRamHygiene.measureAppStorageBytes(dataDir, cacheDir)
+        assertEquals("Both tdlib_data and tdlib_data_alt must be counted", 7_000L, report.tdlibDataBytes)
+        assertEquals("code_cache + databases + no_backup must be counted", 16_000L, report.otherCacheBytes)
+        assertEquals(60_000L, report.webViewDisposableCacheBytes)
+
+        // Once WebView is active, pre-WebView staging check refuses
+        StorageAndRamHygiene.markWebViewInitialized()
+        assertFalse(StorageAndRamHygiene.shouldStagePreWebViewPurge(dataDir, cacheDir, maxCacheBytes = 30_000L))
+
+        // App-scoped external Downloads cineflix_update.apk cleanup
+        val now = 1_700_000_000_000L
+        val oldExtApk = writeSizedFile(File(extDownloads, "cineflix_update.apk"), 45_000).apply {
+            setLastModified(now - 30L * 60_000L)
+        }
+        val freed = StorageAndRamHygiene.cleanEphemeralCacheArtifacts(
+            cacheDir = cacheDir,
+            maxOtaApkAgeMs = 20L * 60_000L,
+            nowMs = now,
+            externalDownloadsDir = extDownloads
+        )
+        assertEquals(45_000L, freed)
+        assertFalse(oldExtApk.exists())
+
+        // Verify 4K Remux (~36 Mbps = 4.5 MB/s) rebuffer duration fits inside even 1 GB TV's 18 MB target buffer
+        val lowTvBudget = StorageAndRamHygiene.computeOptimalPlayerRamBudget(1_024L * 1024L * 1024L, isTv = true)
+        val bytesForRebufferAt36Mbps = (lowTvBudget.bufferForPlaybackAfterRebufferMs / 1000.0) * 4.5 * 1024.0 * 1024.0
+        assertTrue(
+            "Rebuffer threshold (${lowTvBudget.bufferForPlaybackAfterRebufferMs}ms -> ${bytesForRebufferAt36Mbps.toLong()}B) must fit inside ${lowTvBudget.exoTargetBufferBytes}B",
+            bytesForRebufferAt36Mbps < lowTvBudget.exoTargetBufferBytes
+        )
+
+        // Verify hygiene JS includes IndexedDB deduplicator (with full char hash + _alt_search_titles),
+        // lazy CineStream property hook, GramJs:apiCache guard & ts-sorted tmdb_* LRU
+        val js = StorageAndRamHygiene.buildWebViewStorageHygieneJs(forceCompactIdb = false)
+        assertTrue(js.contains("__cfIdbDedupInstalled"))
+        assertTrue(js.contains("_alt_search_titles"))
+        assertTrue(js.contains("__cfCineStreamPropHooked"))
+        assertTrue(js.contains("trimTmdbLocalStorage"))
+        assertTrue(js.contains("GramJs:apiCache"))
+        assertTrue(js.contains("tmdb_"))
+    }
+
+    @Test
+    fun adaptiveRamAndBitrateLoadControl_scalesByRamAndHeapWithoutOomOrDeadlock() {
+        val mb = 1024L * 1024L
+
+        // 1. <= 2 GB 32-bit Android TV (1.5 GB RAM, 128 MB heap) -> safe 20 MB cap
+        val tv32Bit = StorageAndRamHygiene.computeOptimalPlayerRamBudget(
+            totalDeviceRamBytes = 1_500L * mb,
+            isTv = true,
+            jvmMaxMemoryBytes = 128L * mb,
+            estimatedBitrateBps = 8_000_000L
+        )
+        assertFalse(tv32Bit.prioritizeTimeOverSizeThresholds)
+        assertEquals((20L * mb).toInt(), tv32Bit.exoTargetBufferBytes)
+
+        // 2. >= 4 GB RAM devices with ample JVM heap scale to 64–96 MB
+        val phone4Gb = StorageAndRamHygiene.computeOptimalPlayerRamBudget(
+            totalDeviceRamBytes = 4_096L * mb,
+            isTv = false,
+            jvmMaxMemoryBytes = 256L * mb,
+            estimatedBitrateBps = 28_000_000L
+        )
+        assertFalse(phone4Gb.prioritizeTimeOverSizeThresholds)
+        assertEquals((64L * mb).toInt(), phone4Gb.exoTargetBufferBytes)
+        assertTrue("High-bitrate >15 Mbps playback buffer should be 3.5–5s", phone4Gb.bufferForPlaybackMs in 3_500..5_000)
+        assertTrue("High-bitrate >15 Mbps rebuffer buffer should be 5–7s", phone4Gb.bufferForPlaybackAfterRebufferMs in 5_000..7_000)
+
+        val phone8Gb = StorageAndRamHygiene.computeOptimalPlayerRamBudget(
+            totalDeviceRamBytes = 8_192L * mb,
+            isTv = false,
+            jvmMaxMemoryBytes = 512L * mb,
+            estimatedBitrateBps = 35_000_000L
+        )
+        assertFalse(phone8Gb.prioritizeTimeOverSizeThresholds)
+        assertEquals((96L * mb).toInt(), phone8Gb.exoTargetBufferBytes)
+
+        // 3. Constrained JVM heap (e.g. 96 MB maxMemory on quirky OEM ROM despite 6 GB total RAM) clamps to <=30% of heap
+        val heapClamped = StorageAndRamHygiene.computeOptimalPlayerRamBudget(
+            totalDeviceRamBytes = 6_144L * mb,
+            isTv = false,
+            jvmMaxMemoryBytes = 96L * mb,
+            estimatedBitrateBps = 20_000_000L
+        )
+        assertTrue(heapClamped.exoTargetBufferBytes <= (30L * mb).toInt())
+
+        // 4. AdaptiveByteSafeLoadControl unlocks playback at 85% of targetBufferBytes even if bufferedDurationUs < rebufferUs
+        //    (preventing v70's rebuffer deadlock on high-bitrate spikes while keeping prioritizeTimeOverSizeThresholds=false!)
+        //    AND implements the complete Media3 1.7 LoadControl lifecycle without throwing IllegalStateException!
+        val allocator = androidx.media3.exoplayer.upstream.DefaultAllocator(true, 64 * 1024)
+        val targetBytes = 20 * 1024 * 1024 // 20 MB
+        val loadControl = com.cineflix.android.ui.player.AdaptiveByteSafeLoadControl(
+            allocator = allocator,
+            minBufferMs = 15_000,
+            maxBufferMs = 30_000,
+            initialBufferForPlaybackMs = 1_500,
+            initialBufferForPlaybackAfterRebufferMs = 2_500,
+            targetBufferBytes = targetBytes,
+            prioritizeTimeOverSizeThresholds = false
+        )
+        val asInterface: androidx.media3.exoplayer.LoadControl = loadControl
+        val playerId = androidx.media3.exoplayer.analytics.PlayerId.UNSET
+        val timeline = androidx.media3.common.Timeline.EMPTY
+        val mediaPeriodId = androidx.media3.exoplayer.source.MediaSource.MediaPeriodId(Any())
+
+        // Regression check for b72 crash: ExoPlayerImplInternal invokes getBackBufferDurationUs,
+        // retainBackBufferFromKeyframe, onPrepared, onTracksSelected, shouldContinueLoading,
+        // shouldStartPlayback, shouldContinuePreloading, onStopped, and onReleased through LoadControl.
+        assertSame(allocator, asInterface.allocator)
+        assertEquals(0L, asInterface.getBackBufferDurationUs(playerId))
+        assertFalse(asInterface.retainBackBufferFromKeyframe(playerId))
+        asInterface.onPrepared(playerId)
+
+        // Simulate Matroska container header probe discovering a 36 Mbps Remux after player init
+        loadControl.updateEstimatedBitrate(36_000_000L)
+        assertTrue(loadControl.getBufferForPlaybackAfterRebufferMs() >= 5_500L)
+
+        val lowDurationRebufferParams = androidx.media3.exoplayer.LoadControl.Parameters(
+            playerId,
+            timeline,
+            mediaPeriodId,
+            /* playbackPositionUs = */ 10_000_000L,
+            /* bufferedDurationUs = */ 3_000_000L, // 3.0s (> old 2.5s default, but < 6.0s adaptive Remux threshold!)
+            /* playbackSpeed = */ 1.0f,
+            /* playWhenReady = */ true,
+            /* rebuffering = */ true,
+            /* targetLiveOffsetUs = */ androidx.media3.common.C.TIME_UNSET,
+            /* lastRebufferRealtimeMs = */ androidx.media3.common.C.TIME_UNSET
+        )
+        asInterface.onTracksSelected(
+            lowDurationRebufferParams,
+            androidx.media3.exoplayer.source.TrackGroupArray.EMPTY,
+            emptyArray()
+        )
+        assertTrue("Under minBufferMs and under targetBufferBytes, shouldContinueLoading must return true", asInterface.shouldContinueLoading(lowDurationRebufferParams))
+        assertFalse("While loading, shouldContinuePreloading must return false", asInterface.shouldContinuePreloading(timeline, mediaPeriodId, 0L))
+        assertFalse("With 0 allocated bytes and only 3.0s buffered on 36 Mbps Remux, must wait for adaptive rebuffer cushion", asInterface.shouldStartPlayback(lowDurationRebufferParams))
+
+        // Allocate >= 85% of 20 MB (276 * 64 KB = 17.25 MB >= 17.0 MB)
+        val buffers = ArrayList<androidx.media3.exoplayer.upstream.Allocation>(330)
+        repeat(276) { buffers.add(allocator.allocate()) }
+        try {
+            assertTrue(
+                "At >=85% of targetBufferBytes, shouldStartPlayback MUST return true to prevent rebuffer deadlock",
+                asInterface.shouldStartPlayback(lowDurationRebufferParams)
+            )
+            // Allocate up to 100% of 20 MB (320 * 64 KB = 20 MB) -> shouldContinueLoading MUST stop to prevent OOM!
+            repeat(44) { buffers.add(allocator.allocate()) }
+            assertFalse(
+                "At >=100% of targetBufferBytes with prioritizeTimeOverSizeThresholds=false, shouldContinueLoading must return false",
+                asInterface.shouldContinueLoading(lowDurationRebufferParams)
+            )
+        } finally {
+            buffers.forEach { allocator.release(it) }
+            asInterface.onStopped(playerId)
+            asInterface.onReleased(playerId)
+            allocator.trim()
+        }
+
+        // Edge case: minBufferMs smaller than initialBufferForPlaybackAfterRebufferMs must clamp safely without IllegalArgumentException
+        val clampedControl = com.cineflix.android.ui.player.AdaptiveByteSafeLoadControl(
+            allocator = allocator,
+            minBufferMs = 1_000,
+            maxBufferMs = 2_000,
+            initialBufferForPlaybackMs = 4_000,
+            initialBufferForPlaybackAfterRebufferMs = 6_000,
+            targetBufferBytes = targetBytes
+        )
+        assertEquals(0L, clampedControl.getBackBufferDurationUs(playerId))
+
+        // Edge case: C.LENGTH_UNSET (-1) or prioritizeTimeOverSizeThresholds=true must NEVER set byteSafetyThresholdBytes=1L
+        val unsetTargetControl = com.cineflix.android.ui.player.AdaptiveByteSafeLoadControl(
+            allocator = allocator,
+            minBufferMs = 15_000,
+            maxBufferMs = 30_000,
+            initialBufferForPlaybackMs = 2_500,
+            initialBufferForPlaybackAfterRebufferMs = 4_500,
+            targetBufferBytes = androidx.media3.common.C.LENGTH_UNSET
+        )
+        val timePrioritizedControl = com.cineflix.android.ui.player.AdaptiveByteSafeLoadControl(
+            allocator = allocator,
+            minBufferMs = 15_000,
+            maxBufferMs = 30_000,
+            initialBufferForPlaybackMs = 2_500,
+            initialBufferForPlaybackAfterRebufferMs = 4_500,
+            targetBufferBytes = targetBytes,
+            prioritizeTimeOverSizeThresholds = true
+        )
+        assertEquals(Long.MAX_VALUE, unsetTargetControl.byteSafetyThresholdBytes)
+        assertEquals(Long.MAX_VALUE, timePrioritizedControl.byteSafetyThresholdBytes)
+        val singleChunk = allocator.allocate()
+        try {
+            assertFalse(
+                "C.LENGTH_UNSET targetBufferBytes must not prematurely start playback on 64KB allocated",
+                unsetTargetControl.shouldStartPlayback(lowDurationRebufferParams)
+            )
+            assertFalse(
+                "prioritizeTimeOverSizeThresholds=true must wait for time threshold",
+                timePrioritizedControl.shouldStartPlayback(lowDurationRebufferParams)
+            )
+        } finally {
+            allocator.release(singleChunk)
+            allocator.trim()
+        }
+    }
+
+    @Test
+    fun playerFluidAlternativeSelectionAndVideoCapabilitiesGuard_workAccurately() {
+        val gb = 1024L * 1024L * 1024L
+        val json = """
+            [
+              {"fileId":101,"msgId":5001,"chatId":-1001,"fileSize":${43L * gb},"mimeType":"video/x-matroska","fileName":"Movie.2024.2160p.UHD.Remux.HEVC.HDR10.mkv","label":"4K Remux • ~48.0 Mbps","estimatedMbps":48.0,"isHevc":true,"isHdrOrMain10":true,"height":2160,"multipartJson":"[{\"fileId\":101,\"size\":2000000000}]"},
+              {"fileId":102,"msgId":5002,"chatId":-1001,"fileSize":${9L * gb},"mimeType":"video/x-matroska","fileName":"Movie.2024.2160p.WEB-DL.HEVC.HDR10.mkv","label":"4K HDR • ~11.2 Mbps","estimatedMbps":11.2,"isHevc":true,"isHdrOrMain10":true,"height":2160},
+              {"fileId":103,"msgId":5003,"chatId":-1001,"fileSize":${3500L * 1024L * 1024L},"mimeType":"video/mp4","fileName":"Movie.2024.1080p.AVC.mp4","label":"1080p Fluida • ~4.4 Mbps","estimatedMbps":4.4,"isHevc":false,"isHdrOrMain10":false,"height":1080}
+            ]
+        """.trimIndent()
+        val parsed = com.cineflix.android.ui.player.PlayerActivity.parseAlternativeVersionsJson(json)
+        assertEquals(3, parsed.size)
+
+        // When playing 43 GB Remux (101) on a 1080p SDR-only TV (hwMain10Supported=false, maxHwHeight=1080),
+        // must skip 4K HDR #102 and pick 1080p AVC #103!
+        val chosenTv = com.cineflix.android.ui.player.PlayerActivity.selectBestFluidAlternative(
+            alternatives = parsed,
+            currentFileId = 101,
+            currentMsgId = 5001L,
+            currentEstimatedMbps = 48.0,
+            maxTargetMbps = 15.0,
+            hwHevcSupported = true,
+            hwMain10Supported = false,
+            maxHwHeight = 1080
+        )
+        assertNotNull(chosenTv)
+        assertEquals(103, chosenTv!!.fileId)
+
+        // Verify MediaCodecVideoDecoderException / NO_EXCEEDS_CAPABILITIES never triggers force_software_audio
+        val videoCapsError = androidx.media3.common.PlaybackException(
+            "MediaCodecVideoRenderer error, format_supported=NO_EXCEEDS_CAPABILITIES",
+            RuntimeException("MediaCodecVideoDecoderException: Decoder failed: OMX.amlogic.hevc.decoder"),
+            androidx.media3.common.PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES
+        )
+        assertTrue(com.cineflix.android.ui.player.PlayerActivity.isVideoDecoderCapabilitiesFailure(videoCapsError))
+
+        val audioError = androidx.media3.common.PlaybackException(
+            "AudioTrack init failed",
+            RuntimeException("AudioSinkInitializationException"),
+            androidx.media3.common.PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED
+        )
+        assertFalse(com.cineflix.android.ui.player.PlayerActivity.isVideoDecoderCapabilitiesFailure(audioError))
+
+        // Verify rebuffer fluid-switch trigger handles VBR action peaks and unmeasured slow startups
+        assertFalse(com.cineflix.android.ui.player.PlayerActivity.shouldSuggestFluidSwitchOnRebuffer(1, 35.8, 10.0))
+        assertTrue(com.cineflix.android.ui.player.PlayerActivity.shouldSuggestFluidSwitchOnRebuffer(2, 35.8, 10.0))
+        assertTrue(
+            "VBR peaks (~1.2x average bitrate) causing 2 rebuffers at 31 Mbps on a 28 Mbps file must suggest fluid switch",
+            com.cineflix.android.ui.player.PlayerActivity.shouldSuggestFluidSwitchOnRebuffer(2, 28.0, 31.0)
+        )
+        assertTrue(com.cineflix.android.ui.player.PlayerActivity.shouldSuggestFluidSwitchOnRebuffer(2, 35.8, 0.0))
+        assertFalse(com.cineflix.android.ui.player.PlayerActivity.shouldSuggestFluidSwitchOnRebuffer(2, 4.0, 0.0))
+        assertFalse(com.cineflix.android.ui.player.PlayerActivity.shouldSuggestFluidSwitchOnRebuffer(2, 20.0, 75.0))
+    }
 }

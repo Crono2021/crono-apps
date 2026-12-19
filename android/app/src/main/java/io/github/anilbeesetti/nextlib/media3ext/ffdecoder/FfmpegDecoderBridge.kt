@@ -8,10 +8,17 @@ import androidx.media3.common.MimeTypes
 import androidx.media3.common.util.TraceUtil
 import androidx.media3.common.util.Util
 import androidx.media3.decoder.CryptoConfig
+import androidx.media3.decoder.Decoder
+import androidx.media3.decoder.DecoderException
+import androidx.media3.decoder.DecoderInputBuffer
+import androidx.media3.decoder.VideoDecoderOutputBuffer
 import androidx.media3.exoplayer.RendererCapabilities
 import androidx.media3.exoplayer.audio.AudioRendererEventListener
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DecoderAudioRenderer
+import androidx.media3.exoplayer.video.DecoderVideoRenderer
+import androidx.media3.exoplayer.video.VideoRendererEventListener
+import java.util.Locale
 import kotlin.math.max
 import kotlin.math.min
 
@@ -56,22 +63,169 @@ internal fun sanitizeAudioFormatForFfmpeg(format: Format): Format {
 }
 
 /**
- * Sanitizes a Media3 [Format] before passing it to NextLib's [FfmpegVideoDecoder] so that
- * `video/avc` with a single `avcC` `initializationData` entry never triggers an uncaught
- * `IndexOutOfBoundsException` inside `FfmpegVideoDecoder.getExtraData()` (which unconditionally
- * accesses `initializationData.get(0)` AND `initializationData.get(1)` when `initializationData`
- * is non-empty).
+ * Sanitizes a Media3 [Format] before passing it to NextLib's [FfmpegVideoDecoder] so that:
+ * 1. `video/dolby-vision` Profile 7/8/4 (HEVC base) maps to `video/hevc` and Profile 9 (`dvav`/`dva1`)
+ *    maps to `video/avc`, while Profile 5 (`dvhe.05`/`dvh1.05`, no HDR10 base) stays unmapped.
+ * 2. `video/avc` with a single `avcC` `initializationData` entry never triggers an uncaught
+ *    `IndexOutOfBoundsException` inside `FfmpegVideoDecoder.getExtraData()` (which unconditionally
+ *    accesses `initializationData.get(0)` AND `initializationData.get(1)` when `initializationData`
+ *    is non-empty).
  */
 internal fun sanitizeVideoFormatForFfmpeg(format: Format): Format {
-    val mime = format.sampleMimeType ?: return format
-    val initData = format.initializationData
+    val rawMime = format.sampleMimeType ?: return format
+    val effectiveFormat = if (rawMime == MimeTypes.VIDEO_DOLBY_VISION) {
+        val codecs = format.codecs?.lowercase(Locale.ROOT).orEmpty()
+        when {
+            codecs.startsWith("dvhe.05") || codecs.startsWith("dvh1.05") -> format
+            codecs.startsWith("dvav") || codecs.startsWith("dva1") ->
+                format.buildUpon().setSampleMimeType(MimeTypes.VIDEO_H264).build()
+            else ->
+                format.buildUpon().setSampleMimeType(MimeTypes.VIDEO_H265).build()
+        }
+    } else {
+        format
+    }
+    val mime = effectiveFormat.sampleMimeType ?: return effectiveFormat
+    val initData = effectiveFormat.initializationData
     if (mime == MimeTypes.VIDEO_H264 && initData.size == 1) {
         val avcC = initData[0]
-        return format.buildUpon()
+        return effectiveFormat.buildUpon()
             .setInitializationData(listOf(avcC, ByteArray(0)))
             .build()
     }
-    return format
+    return effectiveFormat
+}
+
+/**
+ * Returns true when a video's dimensions are within the safe ceiling for automatic
+ * CPU software fallback (up to 1080p / 1920x1200 in either orientation).
+ * 4K / UHD videos return false so hardware MediaCodec always gets first shot even when
+ * a conservative device reports FORMAT_EXCEEDS_CAPABILITIES on level/bitrate metadata.
+ */
+internal fun isAutoSoftwareVideoResolution(width: Int, height: Int): Boolean {
+    if (width <= 0 || height <= 0) return true
+    val longEdge = max(width, height)
+    val shortEdge = min(width, height)
+    return longEdge <= 2048 && shortEdge <= 1200
+}
+
+/**
+ * Safe replacement for NextLib's [FfmpegVideoRenderer] that sanitizes `Format.initializationData`
+ * (preventing the `IndexOutOfBoundsException` on single-entry `avcC`) and decodes 10-bit profiles
+ * (`H.264 Hi10P`, `HEVC Main 10`, `VP9 10-bit`, `MPEG-2`) directly to `Surface` via multi-threaded FFmpeg.
+ *
+ * In automatic mode (`isSoftwareVideoPreferred() == false`), resolutions above 1080p return
+ * `FORMAT_EXCEEDS_CAPABILITIES` so hardware `MediaCodecVideoRenderer` (listed first) always wins ties
+ * on 4K files, while <=1080p 10-bit streams seamlessly fall back to FFmpeg. When forced (manual toggle
+ * or runtime hardware error retry), all supported resolutions return `FORMAT_HANDLED`.
+ */
+fun createCineflixSafeFfmpegVideoRenderer(
+    allowedJoiningTimeMs: Long,
+    eventHandler: Handler? = null,
+    eventListener: VideoRendererEventListener? = null,
+    maxDroppedFramesToNotify: Int = 50,
+    isSoftwareVideoPreferred: () -> Boolean = { false }
+): androidx.media3.exoplayer.Renderer {
+    return CineflixSafeFfmpegVideoRenderer(
+        allowedJoiningTimeMs = allowedJoiningTimeMs,
+        eventHandler = eventHandler,
+        eventListener = eventListener,
+        maxDroppedFramesToNotify = maxDroppedFramesToNotify,
+        isSoftwareVideoPreferred = isSoftwareVideoPreferred
+    )
+}
+
+private class CineflixSafeFfmpegVideoRenderer(
+    allowedJoiningTimeMs: Long,
+    eventHandler: Handler? = null,
+    eventListener: VideoRendererEventListener? = null,
+    maxDroppedFramesToNotify: Int = 50,
+    private val isSoftwareVideoPreferred: () -> Boolean = { false }
+) : DecoderVideoRenderer(allowedJoiningTimeMs, eventHandler, eventListener, maxDroppedFramesToNotify) {
+
+    companion object {
+        private const val TAG = "CineflixFfmpegVideoRenderer"
+        private const val NUM_INPUT_BUFFERS = 8
+        private const val NUM_OUTPUT_BUFFERS = 8
+        private const val DEFAULT_INPUT_BUFFER_SIZE = 1024 * 1024 // 1 MB for high-bitrate 10-bit keyframes
+    }
+
+    private var activeDecoder: FfmpegVideoDecoder? = null
+
+    override fun getName(): String = TAG
+
+    override fun supportsFormat(format: Format): Int {
+        val rawMime = format.sampleMimeType ?: return RendererCapabilities.create(C.FORMAT_UNSUPPORTED_TYPE)
+        if (!FfmpegLibrary.isAvailable() || !MimeTypes.isVideo(rawMime)) {
+            return RendererCapabilities.create(C.FORMAT_UNSUPPORTED_TYPE)
+        }
+        val safeMime = sanitizeVideoFormatForFfmpeg(format).sampleMimeType
+            ?: return RendererCapabilities.create(C.FORMAT_UNSUPPORTED_SUBTYPE)
+        if (!FfmpegLibrary.supportsFormat(safeMime)) {
+            return RendererCapabilities.create(C.FORMAT_UNSUPPORTED_SUBTYPE)
+        }
+        if (format.cryptoType != C.CRYPTO_TYPE_NONE) {
+            return RendererCapabilities.create(C.FORMAT_UNSUPPORTED_DRM)
+        }
+        val formatSupport = if (!isSoftwareVideoPreferred() && !isAutoSoftwareVideoResolution(format.width, format.height)) {
+            C.FORMAT_EXCEEDS_CAPABILITIES
+        } else {
+            C.FORMAT_HANDLED
+        }
+        return RendererCapabilities.create(
+            formatSupport,
+            RendererCapabilities.ADAPTIVE_SEAMLESS,
+            RendererCapabilities.TUNNELING_NOT_SUPPORTED
+        )
+    }
+
+    @Throws(DecoderException::class)
+    override fun createDecoder(
+        format: Format,
+        cryptoConfig: CryptoConfig?
+    ): Decoder<DecoderInputBuffer, out VideoDecoderOutputBuffer, out DecoderException> {
+        TraceUtil.beginSection("createCineflixFfmpegVideoDecoder")
+        try {
+            val safeFormat = sanitizeVideoFormatForFfmpeg(format)
+            val initialInputBufferSize = if (safeFormat.maxInputSize != Format.NO_VALUE && safeFormat.maxInputSize > 0) {
+                max(safeFormat.maxInputSize, DEFAULT_INPUT_BUFFER_SIZE)
+            } else {
+                DEFAULT_INPUT_BUFFER_SIZE
+            }
+            val threads = min(6, max(2, Runtime.getRuntime().availableProcessors()))
+            val decoder = FfmpegVideoDecoder(
+                NUM_INPUT_BUFFERS,
+                NUM_OUTPUT_BUFFERS,
+                initialInputBufferSize,
+                threads,
+                safeFormat
+            )
+            activeDecoder = decoder
+            return decoder
+        } finally {
+            TraceUtil.endSection()
+        }
+    }
+
+    @Throws(FfmpegDecoderException::class)
+    override fun renderOutputBufferToSurface(
+        outputBuffer: VideoDecoderOutputBuffer,
+        surface: Surface
+    ) {
+        val dec = activeDecoder
+            ?: throw FfmpegDecoderException("Failed to render output buffer to surface: decoder is not initialized.")
+        dec.renderToSurface(outputBuffer, surface)
+        outputBuffer.release()
+    }
+
+    override fun setDecoderOutputMode(outputMode: Int) {
+        activeDecoder?.setOutputMode(outputMode)
+    }
+
+    override fun releaseDecoder() {
+        super.releaseDecoder()
+        activeDecoder = null
+    }
 }
 
 /**

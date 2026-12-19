@@ -1,6 +1,8 @@
 package com.cineflix.android.ui.player
 
 import android.view.KeyEvent
+import androidx.media3.common.Player
+import androidx.media3.exoplayer.SeekParameters
 import com.cineflix.android.MainActivity
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -583,5 +585,214 @@ class LiveTvZappingAndSeekLockTest {
         )
         assertTrue(boundedNullEnd.creditsTrimmed)
         assertEquals(5655, boundedNullEnd.broadcastDurationSec)
+    }
+
+    @Test
+    fun preferredSeekParametersUseIdrSyncKeyframes() {
+        assertEquals(SeekParameters.PREVIOUS_SYNC, PlayerActivity.resolvePreferredSeekParameters(isLiveTvMode = true))
+        assertEquals(SeekParameters.CLOSEST_SYNC, PlayerActivity.resolvePreferredSeekParameters(isLiveTvMode = false))
+    }
+
+    @Test
+    fun blackVideoWatchdogTriggersOnceOnlyWhenReadyWithAudioAndZeroFrames() {
+        // Mid-stream Live TV start, STATE_READY + playing, video track selected, 0 frames rendered -> MUST recover
+        assertTrue(
+            PlayerActivity.shouldTriggerBlackVideoRecovery(
+                hasRenderedFirstFrame = false,
+                isAnyCastActive = false,
+                isFinishingOrDestroyed = false,
+                isReleasingOrRecovering = false,
+                isActivityPaused = false,
+                playbackState = Player.STATE_READY,
+                playWhenReady = true,
+                hasSelectedVideoTrack = true,
+                startedWithNonZeroOffset = true,
+                currentPositionMs = 1_230_000L,
+                recoveryAttempts = 0
+            )
+        )
+
+        // Already rendered first frame -> never trigger
+        assertFalse(
+            PlayerActivity.shouldTriggerBlackVideoRecovery(
+                hasRenderedFirstFrame = true,
+                isAnyCastActive = false,
+                isFinishingOrDestroyed = false,
+                isReleasingOrRecovering = false,
+                isActivityPaused = false,
+                playbackState = Player.STATE_READY,
+                playWhenReady = true,
+                hasSelectedVideoTrack = true,
+                startedWithNonZeroOffset = true,
+                currentPositionMs = 1_230_000L,
+                recoveryAttempts = 0
+            )
+        )
+
+        // Bounded to 1 attempt max -> never loop
+        assertFalse(
+            PlayerActivity.shouldTriggerBlackVideoRecovery(
+                hasRenderedFirstFrame = false,
+                isAnyCastActive = false,
+                isFinishingOrDestroyed = false,
+                isReleasingOrRecovering = false,
+                isActivityPaused = false,
+                playbackState = Player.STATE_READY,
+                playWhenReady = true,
+                hasSelectedVideoTrack = true,
+                startedWithNonZeroOffset = true,
+                currentPositionMs = 1_230_000L,
+                recoveryAttempts = 1
+            )
+        )
+
+        // Audio-only file, casting, paused, or still buffering -> never trigger
+        assertFalse(
+            PlayerActivity.shouldTriggerBlackVideoRecovery(
+                hasRenderedFirstFrame = false,
+                isAnyCastActive = false,
+                isFinishingOrDestroyed = false,
+                isReleasingOrRecovering = false,
+                isActivityPaused = false,
+                playbackState = Player.STATE_READY,
+                playWhenReady = true,
+                hasSelectedVideoTrack = false,
+                startedWithNonZeroOffset = true,
+                currentPositionMs = 50_000L,
+                recoveryAttempts = 0
+            )
+        )
+        assertFalse(
+            PlayerActivity.shouldTriggerBlackVideoRecovery(
+                hasRenderedFirstFrame = false,
+                isAnyCastActive = true,
+                isFinishingOrDestroyed = false,
+                isReleasingOrRecovering = false,
+                isActivityPaused = false,
+                playbackState = Player.STATE_READY,
+                playWhenReady = true,
+                hasSelectedVideoTrack = true,
+                startedWithNonZeroOffset = true,
+                currentPositionMs = 50_000L,
+                recoveryAttempts = 0
+            )
+        )
+        assertFalse(
+            PlayerActivity.shouldTriggerBlackVideoRecovery(
+                hasRenderedFirstFrame = false,
+                isAnyCastActive = false,
+                isFinishingOrDestroyed = false,
+                isReleasingOrRecovering = false,
+                isActivityPaused = false,
+                playbackState = Player.STATE_BUFFERING,
+                playWhenReady = true,
+                hasSelectedVideoTrack = true,
+                startedWithNonZeroOffset = true,
+                currentPositionMs = 50_000L,
+                recoveryAttempts = 0
+            )
+        )
+        assertFalse(
+            PlayerActivity.shouldTriggerBlackVideoRecovery(
+                hasRenderedFirstFrame = false,
+                isAnyCastActive = false,
+                isFinishingOrDestroyed = false,
+                isReleasingOrRecovering = false,
+                isActivityPaused = false,
+                playbackState = Player.STATE_READY,
+                playWhenReady = true,
+                hasSelectedVideoTrack = true,
+                startedWithNonZeroOffset = false,
+                currentPositionMs = 1_000L,
+                recoveryAttempts = 0
+            )
+        )
+    }
+
+    @Test
+    fun inProcessRoutingDeliversFullscreenAndPipLiveZapsWithoutBackgroundActivityLaunch() {
+        // Fullscreen foreground PlayerActivity receiving CH-/CH+ Live TV zap -> route in-process (bypasses Android 14/15 BAL)
+        assertTrue(
+            PlayerActivity.shouldRouteNewIntentInProcess(
+                isInstanceAlive = true,
+                isInPipMode = false,
+                isAnyCastActive = false,
+                isActivityPausedForLifecycle = false,
+                isNewIntentLive = true,
+                expandFromPip = false,
+                liveTvZapPending = true,
+                liveTvAutoAdvancePending = false
+            )
+        )
+
+        // Fullscreen foreground PlayerActivity receiving automatic next-episode advance -> route in-process
+        assertTrue(
+            PlayerActivity.shouldRouteNewIntentInProcess(
+                isInstanceAlive = true,
+                isInPipMode = false,
+                isAnyCastActive = false,
+                isActivityPausedForLifecycle = false,
+                isNewIntentLive = true,
+                expandFromPip = false,
+                liveTvZapPending = false,
+                liveTvAutoAdvancePending = true
+            )
+        )
+
+        // PiP stay-in-PiP Live TV zap -> route in-process
+        assertTrue(
+            PlayerActivity.shouldRouteNewIntentInProcess(
+                isInstanceAlive = true,
+                isInPipMode = true,
+                isAnyCastActive = false,
+                isActivityPausedForLifecycle = false,
+                isNewIntentLive = true,
+                expandFromPip = false,
+                liveTvZapPending = false,
+                liveTvAutoAdvancePending = false
+            )
+        )
+
+        // PiP expanding back to fullscreen -> must use startActivity() to exit PiP
+        assertFalse(
+            PlayerActivity.shouldRouteNewIntentInProcess(
+                isInstanceAlive = true,
+                isInPipMode = true,
+                isAnyCastActive = false,
+                isActivityPausedForLifecycle = false,
+                isNewIntentLive = true,
+                expandFromPip = true,
+                liveTvZapPending = false,
+                liveTvAutoAdvancePending = false
+            )
+        )
+
+        // Paused/backgrounded PlayerActivity -> must use startActivity() to bring to foreground
+        assertFalse(
+            PlayerActivity.shouldRouteNewIntentInProcess(
+                isInstanceAlive = true,
+                isInPipMode = false,
+                isAnyCastActive = false,
+                isActivityPausedForLifecycle = true,
+                isNewIntentLive = true,
+                expandFromPip = false,
+                liveTvZapPending = true,
+                liveTvAutoAdvancePending = false
+            )
+        )
+
+        // Dead instance -> false
+        assertFalse(
+            PlayerActivity.shouldRouteNewIntentInProcess(
+                isInstanceAlive = false,
+                isInPipMode = false,
+                isAnyCastActive = false,
+                isActivityPausedForLifecycle = false,
+                isNewIntentLive = true,
+                expandFromPip = false,
+                liveTvZapPending = true,
+                liveTvAutoAdvancePending = false
+            )
+        )
     }
 }

@@ -2187,6 +2187,637 @@ class DlnaAndStreamServerTest {
         assertEquals("Disk cache hit must not trigger a purge even when reservedBytes == limitBytes", 1, purgeCalls.get())
     }
 
+    @Test
+    fun universalPrefetchAndProbeRulesApplyEquallyAcrossAllVideoWeightsAndRamTiers() {
+        val mb = 1024L * 1024L
+        val gb = 1024L * mb
+        val sizesToCheck = listOf(
+            350L * mb,   // 350 MB SD/720p episode
+            3_500L * mb, // 3.5 GB 4K HDR episode (< 8 GB)
+            7_900L * mb, // 7.9 GB 4K movie (< 8 GB)
+            43L * gb     // 43 GB 13-part 4K Remux
+        )
+
+        // 1. Double-buffer is universal across ALL video weights:
+        //    - <=1.65 GB RAM TV (2 MB base) -> 4 MB double-buffer
+        //    - >=2 GB RAM device (4 MB base) -> 8 MB double-buffer
+        //    - Remote Cast / DLNA -> 16 MB buffer
+        for (videoSize in sizesToCheck) {
+            assertEquals(
+                "<=1.65 GB RAM TV must get 4 MB double-buffer for size=$videoSize",
+                4L * mb,
+                LocalStreamServer.computeEffectivePrefetchBufferBytes(
+                    isRemoteCastRoute = false,
+                    localPrefetchBufferBytes = 2L * mb,
+                    remainingStreamBytes = videoSize
+                )
+            )
+            assertEquals(
+                ">=2 GB RAM device must get 8 MB double-buffer for size=$videoSize",
+                8L * mb,
+                LocalStreamServer.computeEffectivePrefetchBufferBytes(
+                    isRemoteCastRoute = false,
+                    localPrefetchBufferBytes = 4L * mb,
+                    remainingStreamBytes = videoSize
+                )
+            )
+            assertEquals(
+                "Remote Cast/DLNA route must get 16 MB buffer for size=$videoSize",
+                16L * mb,
+                LocalStreamServer.computeEffectivePrefetchBufferBytes(
+                    isRemoteCastRoute = true,
+                    localPrefetchBufferBytes = 4L * mb,
+                    remainingStreamBytes = videoSize
+                )
+            )
+        }
+
+        // Tiny clip / near-EOF clamping: never exceeds remainingStreamBytes
+        assertEquals(1_300_000L, LocalStreamServer.computeEffectivePrefetchBufferBytes(false, 4L * mb, 1_300_000L))
+        assertEquals(0L, LocalStreamServer.computeEffectivePrefetchBufferBytes(false, 4L * mb, 0L))
+
+        // 2. Universal fast chunk ramp (1 MB -> 2 MB -> 4 MB -> 4 MB) strictly clamped by remainingBytes
+        assertEquals(1L * mb, LocalStreamServer.computePrefetchChunkTarget(false, prefetchStep = 0, remainingBytes = 5L * gb))
+        assertEquals(2L * mb, LocalStreamServer.computePrefetchChunkTarget(false, prefetchStep = 1, remainingBytes = 5L * gb))
+        assertEquals(4L * mb, LocalStreamServer.computePrefetchChunkTarget(false, prefetchStep = 2, remainingBytes = 5L * gb))
+        assertEquals(4L * mb, LocalStreamServer.computePrefetchChunkTarget(false, prefetchStep = 9, remainingBytes = 5L * gb))
+        assertEquals(4L * mb, LocalStreamServer.computePrefetchChunkTarget(true, prefetchStep = 0, remainingBytes = 5L * gb))
+
+        // Short remaining ranges clamp cleanly without over-requesting
+        assertEquals(314_572L, LocalStreamServer.computePrefetchChunkTarget(false, prefetchStep = 0, remainingBytes = 314_572L))
+        assertEquals(1_572_864L, LocalStreamServer.computePrefetchChunkTarget(false, prefetchStep = 3, remainingBytes = 1_572_864L))
+        assertEquals(0L, LocalStreamServer.computePrefetchChunkTarget(false, prefetchStep = 0, remainingBytes = 0L))
+
+        // 3. Bounded probe vs mid-file seek on short (<16 MB) clips
+        assertTrue(LocalStreamServer.isSuffixRangeHeader("bytes=-524288"))
+        assertFalse(LocalStreamServer.isSuffixRangeHeader("bytes=524288-"))
+        assertFalse(LocalStreamServer.isSuffixRangeHeader(null))
+
+        // Explicit header probe on any video size -> probe
+        assertTrue(LocalStreamServer.isParallelBoundedProbeRequest(true, false, 0L, 65_535L, 1L * mb))
+        assertTrue(LocalStreamServer.isParallelBoundedProbeRequest(true, false, 0L, 65_535L, 4L * gb))
+        // Suffix probe -> probe
+        assertTrue(LocalStreamServer.isParallelBoundedProbeRequest(true, true, 14_500_000L, 14_999_999L, 15_000_000L))
+        // Open-ended <Cues> probe near EOF on 3.5 GB 4K episode (10 MB before EOF) -> probe
+        assertTrue(LocalStreamServer.isParallelBoundedProbeRequest(true, false, 3_500L * mb - 10L * mb, 3_500L * mb - 1L, 3_500L * mb))
+        // Open-ended moov probe near EOF on 15 MB trailer (200 KB before EOF) -> probe
+        assertTrue(LocalStreamServer.isParallelBoundedProbeRequest(true, false, 14_800_000L, 14_999_999L, 15_000_000L))
+        // Mid-file playback seek at 50% of a 15 MB trailer (7.5 MB remaining) -> NOT a probe!
+        assertFalse(LocalStreamServer.isParallelBoundedProbeRequest(true, false, 7_500_000L, 14_999_999L, 15_000_000L))
+        // Full stream from 0 -> NOT a probe!
+        assertFalse(LocalStreamServer.isParallelBoundedProbeRequest(true, false, 0L, 14_999_999L, 15_000_000L))
+        assertFalse(LocalStreamServer.isParallelBoundedProbeRequest(false, false, 0L, 65_535L, 15_000_000L))
+
+        // 4. Open-ended vs bounded Range header & post-header near-EOF playback seek rules
+        assertTrue(LocalStreamServer.isOpenEndedRangeHeader("bytes=0-"))
+        assertTrue(LocalStreamServer.isOpenEndedRangeHeader("bytes=14800000-"))
+        assertFalse(LocalStreamServer.isOpenEndedRangeHeader("bytes=-524288"))
+        assertFalse(LocalStreamServer.isOpenEndedRangeHeader("bytes=0-65535"))
+        assertFalse(LocalStreamServer.isOpenEndedRangeHeader(null))
+
+        // Multi-MB (>4 MB) non-EOF segmented media chunk is a real stream, NOT a metadata probe
+        assertFalse(LocalStreamServer.isParallelBoundedProbeRequest(true, false, 0L, 8L * mb - 1L, 50L * mb))
+        // Open-ended near-EOF playback seek when NO header stream is open -> NOT a probe (gets full double-buffer + ramp)!
+        assertFalse(
+            LocalStreamServer.isParallelBoundedProbeRequest(
+                hasRangeHeader = true,
+                isSuffixRange = false,
+                globalStart = 3_500L * mb - 12L * mb,
+                requestedEnd = 3_500L * mb - 1L,
+                activeSize = 3_500L * mb,
+                isOpenEndedRange = true,
+                hasActiveHeaderStream = false
+            )
+        )
+        // Open-ended near-EOF <Cues> probe WHILE header stream IS active -> IS a parallel probe!
+        assertTrue(
+            LocalStreamServer.isParallelBoundedProbeRequest(
+                hasRangeHeader = true,
+                isSuffixRange = false,
+                globalStart = 3_500L * mb - 12L * mb,
+                requestedEnd = 3_500L * mb - 1L,
+                activeSize = 3_500L * mb,
+                isOpenEndedRange = true,
+                hasActiveHeaderStream = true
+            )
+        )
+    }
+
+    @Test
+    fun endToEndUniversalStreamServerRampsChunksClampsShortClipsAndStreamsMultipartWithoutSizeGate() {
+        val kb = 1024
+        val mb = 1024 * 1024
+
+        fun readHttpStream(port: Int, rangeHeader: String?): Pair<String, ByteArray> {
+            java.net.Socket("127.0.0.1", port).use { sock ->
+                sock.soTimeout = 10_000
+                val req = buildString {
+                    append("GET /stream HTTP/1.1\r\n")
+                    append("Host: 127.0.0.1:$port\r\n")
+                    if (rangeHeader != null) append("Range: $rangeHeader\r\n")
+                    append("Connection: close\r\n\r\n")
+                }
+                sock.getOutputStream().write(req.toByteArray(StandardCharsets.US_ASCII))
+                sock.getOutputStream().flush()
+
+                val raw = sock.getInputStream().readBytes()
+                val sep = "\r\n\r\n".toByteArray(StandardCharsets.US_ASCII)
+                var headerEnd = -1
+                for (i in 0..(raw.size - sep.size)) {
+                    if (raw[i] == sep[0] && raw[i + 1] == sep[1] && raw[i + 2] == sep[2] && raw[i + 3] == sep[3]) {
+                        headerEnd = i
+                        break
+                    }
+                }
+                assertTrue("Valid HTTP header terminator expected", headerEnd > 0)
+                val headers = String(raw, 0, headerEnd, StandardCharsets.US_ASCII)
+                val body = raw.copyOfRange(headerEnd + 4, raw.size)
+                return headers to body
+            }
+        }
+
+        // Subtest A: Single-part 9 MB file (< 8 GB!) over real loopback TCP verifies:
+        //  1. 512 KB initial sync frame
+        //  2. Fast 1 MB -> 2 MB -> 4 MB producer ramp even while client drains immediately
+        //  3. Final slice clamped to exact remaining 1.5 MB (zero over-download past 9 MB)
+        val singleFileBytes = ByteArray(9 * mb) { idx -> ((idx * 31 + 17) and 0xFF).toByte() }
+        val recordedCounts = CopyOnWriteArrayList<Long>()
+        val recordedHints = CopyOnWriteArrayList<Long>()
+        val serverA = LocalStreamServer(
+            engine = null,
+            localPrefetchBufferBytes = 4L * mb,
+            customRangeReader = { _, offset, count, hint, _ ->
+                recordedCounts.add(count)
+                recordedHints.add(hint)
+                val end = (offset + count).toInt()
+                if (offset < 0L || end > singleFileBytes.size) null
+                else singleFileBytes.copyOfRange(offset.toInt(), end)
+            }
+        )
+        try {
+            serverA.start(fileId = 101, totalSize = singleFileBytes.size.toLong(), mimeType = "video/x-matroska")
+            // Bounded middle range probe clamps fileSizeHint strictly to 128 KB aligned end (655_360 < 9 MB)
+            val (probeHeaders, probeBody) = readHttpStream(serverA.listeningPort, "bytes=131072-655359")
+            assertTrue(probeHeaders.startsWith("HTTP/1.1 206"))
+            assertArrayEquals(singleFileBytes.copyOfRange(131_072, 655_360), probeBody)
+            assertEquals(655_360L, recordedHints.single())
+
+            recordedCounts.clear()
+            recordedHints.clear()
+
+            val (fullHeaders, fullBody) = readHttpStream(serverA.listeningPort, "bytes=0-")
+            assertTrue(fullHeaders.startsWith("HTTP/1.1 206"))
+            assertEquals(singleFileBytes.size, fullBody.size)
+            assertArrayEquals(singleFileBytes, fullBody)
+            assertEquals(
+                "Single-part <8GB stream must follow 512KB -> 1MB -> 2MB -> 4MB -> 1.5MB clamped ramp",
+                listOf(
+                    512L * kb,
+                    1L * mb,
+                    2L * mb,
+                    4L * mb,
+                    1536L * kb
+                ),
+                recordedCounts.toList()
+            )
+            assertTrue(recordedHints.all { it == singleFileBytes.size.toLong() })
+        } finally {
+            serverA.stop()
+        }
+
+        // Subtest B: Multipart 2-part stream + parallel EOF <Cues> probe backed by 2-slot BoundedVideoCache
+        val part1Bytes = ByteArray(3 * mb) { idx -> ((idx * 13 + 7) and 0xFF).toByte() }
+        val part2Bytes = ByteArray(3 * mb) { idx -> ((idx * 29 + 3) and 0xFF).toByte() }
+        val purges = AtomicInteger(0)
+        val cacheBackend = object : com.cineflix.android.BoundedVideoCache.Backend {
+            val disk = java.util.concurrent.ConcurrentHashMap<Int, ByteArray>()
+            override fun purge(fileId: Int): Boolean {
+                purges.incrementAndGet()
+                disk.remove(fileId)
+                return true
+            }
+            override fun cached(fileId: Int, offset: Long, count: Long): ByteArray? {
+                val src = disk[fileId] ?: return null
+                val end = (offset + count).toInt()
+                return if (offset >= 0 && end <= src.size) src.copyOfRange(offset.toInt(), end) else null
+            }
+            override fun download(fileId: Int, offset: Long, count: Long): ByteArray? {
+                val full = if (fileId == 201) part1Bytes else part2Bytes
+                disk[fileId] = full
+                val end = (offset + count).toInt()
+                return if (offset >= 0 && end <= full.size) full.copyOfRange(offset.toInt(), end) else null
+            }
+        }
+        val twoSlotCache = com.cineflix.android.BoundedVideoCache(
+            backend = cacheBackend,
+            limitBytes = 16L * mb,
+            maxActiveFiles = 2,
+            readAheadBytes = 0L
+        )
+        val parts = listOf(
+            com.cineflix.android.ui.player.FilePart(fileId = 201, size = part1Bytes.size.toLong()),
+            com.cineflix.android.ui.player.FilePart(fileId = 202, size = part2Bytes.size.toLong())
+        )
+        val totalMultipartSize = (part1Bytes.size + part2Bytes.size).toLong()
+        val serverB = LocalStreamServer(
+            engine = null,
+            localPrefetchBufferBytes = 2L * mb, // <=1.65 GB RAM TV tier -> 4 MB double-buffer
+            customRangeReader = { fileId, offset, count, hint, isCancelled ->
+                twoSlotCache.read(fileId, offset, count, hint, isCancelled)
+            }
+        )
+        try {
+            serverB.start(
+                fileId = 201,
+                totalSize = totalMultipartSize,
+                mimeType = "video/x-matroska",
+                multipartParts = parts
+            )
+            val tailStart = totalMultipartSize - 384L * kb
+            val pool = Executors.newFixedThreadPool(2)
+            try {
+                val streamFuture = pool.submit<ByteArray> {
+                    readHttpStream(serverB.listeningPort, "bytes=0-").second
+                }
+                Thread.sleep(40L) // Trigger parallel EOF <Cues> probe during active Part 1 header settle
+                val tailProbeBody = pool.submit<ByteArray> {
+                    readHttpStream(serverB.listeningPort, "bytes=$tailStart-").second
+                }.get(10, TimeUnit.SECONDS)
+                val fullStreamBody = streamFuture.get(10, TimeUnit.SECONDS)
+
+                val expectedTail = part2Bytes.copyOfRange(part2Bytes.size - 384 * kb, part2Bytes.size)
+                assertArrayEquals("Parallel EOF probe on Part 2 must return exact bytes", expectedTail, tailProbeBody)
+
+                val expectedFull = part1Bytes + part2Bytes
+                assertArrayEquals("Primary multipart stream must complete uninterrupted across Part 1 + Part 2", expectedFull, fullStreamBody)
+                assertEquals("2-slot cache must only do initial purge(201) + initial purge(202) with zero thrashing", 2, purges.get())
+            } finally {
+                pool.shutdownNow()
+            }
+        } finally {
+            serverB.stop()
+        }
+
+        // Subtest C: Tiny <512 KB clip (200 KB) completes in a single clamped read without extra producer fetches
+        val tinyClipBytes = ByteArray(200 * kb) { idx -> ((idx * 19 + 5) and 0xFF).toByte() }
+        val tinyFetchCounts = CopyOnWriteArrayList<Long>()
+        val serverC = LocalStreamServer(
+            engine = null,
+            localPrefetchBufferBytes = 4L * mb,
+            customRangeReader = { _, offset, count, _, _ ->
+                tinyFetchCounts.add(count)
+                val end = (offset + count).toInt()
+                if (offset >= 0 && end <= tinyClipBytes.size) tinyClipBytes.copyOfRange(offset.toInt(), end) else null
+            }
+        )
+        try {
+            serverC.start(fileId = 301, totalSize = tinyClipBytes.size.toLong(), mimeType = "video/mp4")
+            val (tinyHdr, tinyBody) = readHttpStream(serverC.listeningPort, null)
+            assertTrue(tinyHdr.startsWith("HTTP/1.1 200"))
+            assertArrayEquals(tinyClipBytes, tinyBody)
+            assertEquals("200 KB clip must only fetch exact 200 KB once", listOf(200L * kb), tinyFetchCounts.toList())
+        } finally {
+            serverC.stop()
+        }
+
+        // Subtest D: Mid-file seek at 50% of a 10 MB (<16 MB) short trailer supersedes 0- stream and ramps cleanly
+        val shortTrailerBytes = ByteArray(10 * mb) { idx -> ((idx * 7 + 11) and 0xFF).toByte() }
+        val firstStreamBlockedAtSecondChunk = CountDownLatch(1)
+        val firstStreamCancelledLatch = CountDownLatch(1)
+        val seekCounts = CopyOnWriteArrayList<Long>()
+        val serverD = LocalStreamServer(
+            engine = null,
+            localPrefetchBufferBytes = 4L * mb,
+            customRangeReader = { _, offset, count, _, isCancelled ->
+                if (offset == 512L * kb && firstStreamCancelledLatch.count > 0L) {
+                    firstStreamBlockedAtSecondChunk.countDown()
+                    val deadline = System.currentTimeMillis() + 5_000L
+                    while (System.currentTimeMillis() < deadline) {
+                        if (isCancelled?.invoke() == true) {
+                            firstStreamCancelledLatch.countDown()
+                            return@LocalStreamServer null
+                        }
+                        Thread.sleep(10L)
+                    }
+                }
+                if (offset >= 5L * mb) {
+                    seekCounts.add(count)
+                }
+                val end = (offset + count).toInt()
+                if (offset >= 0 && end <= shortTrailerBytes.size) shortTrailerBytes.copyOfRange(offset.toInt(), end) else null
+            }
+        )
+        try {
+            serverD.start(fileId = 401, totalSize = shortTrailerBytes.size.toLong(), mimeType = "video/mp4")
+            val pool = Executors.newFixedThreadPool(2)
+            try {
+                pool.submit {
+                    runCatching { readHttpStream(serverD.listeningPort, "bytes=0-") }
+                }
+                assertTrue("Initial 0- stream must reach second chunk", firstStreamBlockedAtSecondChunk.await(5, TimeUnit.SECONDS))
+
+                val seekOffset = 5 * mb
+                val (seekHdr, seekBody) = readHttpStream(serverD.listeningPort, "bytes=$seekOffset-")
+                assertTrue(seekHdr.startsWith("HTTP/1.1 206"))
+                assertTrue(
+                    "50% seek on 10 MB clip must cancel superseded 0- stream",
+                    firstStreamCancelledLatch.await(2, TimeUnit.SECONDS)
+                )
+                assertArrayEquals(shortTrailerBytes.copyOfRange(seekOffset, shortTrailerBytes.size), seekBody)
+                assertEquals(
+                    "5 MB remaining seek must follow 512KB -> 1MB -> 2MB -> 1.5MB clamped ramp",
+                    listOf(512L * kb, 1L * mb, 2L * mb, 1536L * kb),
+                    seekCounts.toList()
+                )
+            } finally {
+                pool.shutdownNow()
+            }
+        } finally {
+            serverD.stop()
+        }
+    }
+
+    @Test
+    fun probeBackpressureNeverStallsPrimaryPrefetchAndSupersededTailProbesCancelImmediately() {
+        val kb = 1024
+        val mb = 1024 * 1024
+
+        fun readHttpStream(port: Int, rangeHeader: String?): Pair<String, ByteArray> {
+            java.net.Socket("127.0.0.1", port).use { sock ->
+                sock.soTimeout = 10_000
+                val req = buildString {
+                    append("GET /stream HTTP/1.1\r\n")
+                    append("Host: 127.0.0.1:$port\r\n")
+                    if (rangeHeader != null) append("Range: $rangeHeader\r\n")
+                    append("Connection: close\r\n\r\n")
+                }
+                sock.getOutputStream().write(req.toByteArray(StandardCharsets.US_ASCII))
+                sock.getOutputStream().flush()
+                val raw = sock.getInputStream().readBytes()
+                val sep = "\r\n\r\n".toByteArray(StandardCharsets.US_ASCII)
+                var headerEnd = -1
+                for (i in 0..(raw.size - sep.size)) {
+                    if (raw[i] == sep[0] && raw[i + 1] == sep[1] && raw[i + 2] == sep[2] && raw[i + 3] == sep[3]) {
+                        headerEnd = i
+                        break
+                    }
+                }
+                assertTrue("Valid HTTP header terminator expected", headerEnd > 0)
+                return String(raw, 0, headerEnd, StandardCharsets.US_ASCII) to raw.copyOfRange(headerEnd + 4, raw.size)
+            }
+        }
+
+        // Case 1: Paused TCP probe socket (zero-window / unread 4 MB tail probe) must NOT hold activeBoundedProbeCount
+        // during socket writes or stall primary 4K prefetch by 1,000ms per chunk.
+        val mediaBytes = ByteArray(10 * mb) { idx -> ((idx * 23 + 9) and 0xFF).toByte() }
+        // Embed valid MP4 ftyp header so container inspection exercises MP4 path cleanly
+        "ftypisom".toByteArray(StandardCharsets.US_ASCII).copyInto(mediaBytes, destinationOffset = 4)
+
+        val offsetZeroReads = AtomicInteger(0)
+        val server1 = LocalStreamServer(
+            engine = null,
+            localPrefetchBufferBytes = 4L * mb,
+            customRangeReader = { _, offset, count, _, _ ->
+                if (offset == 0L) offsetZeroReads.incrementAndGet()
+                val end = (offset + count).toInt()
+                if (offset >= 0 && end <= mediaBytes.size) mediaBytes.copyOfRange(offset.toInt(), end) else null
+            }
+        )
+        try {
+            server1.start(fileId = 501, totalSize = mediaBytes.size.toLong(), mimeType = "video/mp4")
+            // Single 512 KB startup header inspection (no double 128 KB + 512 KB round-trip at offset 0)
+            server1.inspectInitialDurationMs()
+            assertEquals("inspectInitialDurationMs must perform only 1 read at offset 0", 1, offsetZeroReads.get())
+
+            // Open a 3.5 MB bounded probe with tiny 8 KB receive buffer and leave it paused after reading 1 KB
+            val pausedProbeSock = java.net.Socket()
+            pausedProbeSock.receiveBufferSize = 8 * kb
+            pausedProbeSock.connect(java.net.InetSocketAddress("127.0.0.1", server1.listeningPort), 5_000)
+            try {
+                val probeReq = "GET /stream HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=${6 * mb}-${9 * mb + 512 * kb - 1}\r\nConnection: close\r\n\r\n"
+                pausedProbeSock.getOutputStream().write(probeReq.toByteArray(StandardCharsets.US_ASCII))
+                pausedProbeSock.getOutputStream().flush()
+                val tinyBuf = ByteArray(1024)
+                assertTrue(pausedProbeSock.getInputStream().read(tinyBuf) > 0)
+                Thread.sleep(60L) // Ensure server probe worker finished fetch and is blocked in socket write
+
+                val startedAt = System.nanoTime()
+                val (_, fullBody) = readHttpStream(server1.listeningPort, "bytes=0-")
+                val elapsedMs = (System.nanoTime() - startedAt) / 1_000_000L
+                assertArrayEquals(mediaBytes, fullBody)
+                assertEquals("Cached 512 KB head prefix must serve HTTP offset 0 with zero extra TDLib reads", 1, offsetZeroReads.get())
+                assertTrue(
+                    "Paused TCP probe socket must NOT stall primary prefetch by 1s/chunk (elapsed=${elapsedMs}ms)",
+                    elapsedMs < 1_800L
+                )
+            } finally {
+                runCatching { pausedProbeSock.close() }
+            }
+        } finally {
+            server1.stop()
+        }
+
+        // Case 2: ExoPlayer <Cues> probe superseded by real playback stream cancels immediately (<500ms)
+        // AND post-header near-EOF seek (last 2 MB of 10 MB clip) runs universal ramp instead of synchronous probe.
+        val probeSecondSliceEntered = CountDownLatch(1)
+        val probeCancelledLatch = CountDownLatch(1)
+        val nearEofSeekCounts = CopyOnWriteArrayList<Long>()
+        val server2 = LocalStreamServer(
+            engine = null,
+            localPrefetchBufferBytes = 2L * mb, // <=1.65 GB TV tier -> 4 MB double-buffer
+            customRangeReader = { _, offset, count, _, isCancelled ->
+                // Block the 2nd chunk of the open-ended tail probe (offset = 8.5 MB) until cancelled
+                if (offset == 8L * mb + 512L * kb && probeCancelledLatch.count > 0L) {
+                    probeSecondSliceEntered.countDown()
+                    val deadline = System.currentTimeMillis() + 5_000L
+                    while (System.currentTimeMillis() < deadline) {
+                        if (isCancelled?.invoke() == true) {
+                            probeCancelledLatch.countDown()
+                            return@LocalStreamServer null
+                        }
+                        Thread.sleep(10L)
+                    }
+                }
+                if (probeCancelledLatch.count == 0L && offset >= 8L * mb) {
+                    nearEofSeekCounts.add(count)
+                }
+                val end = (offset + count).toInt()
+                if (offset >= 0 && end <= mediaBytes.size) mediaBytes.copyOfRange(offset.toInt(), end) else null
+            }
+        )
+        try {
+            server2.start(fileId = 502, totalSize = mediaBytes.size.toLong(), mimeType = "video/x-matroska")
+            val pool = Executors.newFixedThreadPool(3)
+            val headSock = java.net.Socket("127.0.0.1", server2.listeningPort)
+            val probeSock = java.net.Socket("127.0.0.1", server2.listeningPort)
+            try {
+                // Step A: Open initial 0- header connection so server has an active header stream
+                headSock.getOutputStream().write("GET /stream HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=0-\r\nConnection: close\r\n\r\n".toByteArray(StandardCharsets.US_ASCII))
+                headSock.getOutputStream().flush()
+                val headSample = ByteArray(4096)
+                assertTrue(headSock.getInputStream().read(headSample) > 0)
+
+                // Step B: Open parallel EOF <Cues> probe at 8 MB..10 MB; drain 1st 512 KB so it enters 2nd slice at 8.5 MB
+                pool.submit {
+                    runCatching {
+                        probeSock.getOutputStream().write("GET /stream HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=${8 * mb}-\r\nConnection: close\r\n\r\n".toByteArray(StandardCharsets.US_ASCII))
+                        probeSock.getOutputStream().flush()
+                        val drain = ByteArray(600 * kb)
+                        var got = 0
+                        while (got < drain.size) {
+                            val r = probeSock.getInputStream().read(drain, got, drain.size - got)
+                            if (r <= 0) break
+                            got += r
+                        }
+                    }
+                }
+                assertTrue("Tail probe must start 512 KB first chunk and reach 8.5 MB slice", probeSecondSliceEntered.await(5, TimeUnit.SECONDS))
+
+                // Step C: Real playback stream starts at 256 KB -> must cancel superseded tail probe immediately!
+                val (_, playBody) = readHttpStream(server2.listeningPort, "bytes=${256 * kb}-")
+                assertTrue("Superseded tail probe must cancel immediately when new stream starts", probeCancelledLatch.await(1, TimeUnit.SECONDS))
+                assertArrayEquals(mediaBytes.copyOfRange(256 * kb, mediaBytes.size), playBody)
+
+                // Step D: Post-playback open-ended seek into last 2 MB (80% of 10 MB clip, no header stream open)
+                // must use universal 512 KB -> 1 MB -> 512 KB clamped ramp!
+                nearEofSeekCounts.clear()
+                val (eofSeekHdr, eofSeekBody) = readHttpStream(server2.listeningPort, "bytes=${8 * mb}-")
+                assertTrue(eofSeekHdr.startsWith("HTTP/1.1 206"))
+                assertArrayEquals(mediaBytes.copyOfRange(8 * mb, mediaBytes.size), eofSeekBody)
+                assertEquals(
+                    "Near-EOF playback seek without active header stream must follow 512KB -> 1MB -> 512KB universal ramp",
+                    listOf(512L * kb, 1L * mb, 512L * kb),
+                    nearEofSeekCounts.toList()
+                )
+            } finally {
+                runCatching { headSock.close() }
+                runCatching { probeSock.close() }
+                pool.shutdownNow()
+            }
+        } finally {
+            server2.stop()
+        }
+    }
+
+    @Test
+    fun cineScreenStreamServerUniversalDoubleBufferRampMultipartAndSeekCancellation() {
+        val kb = 1024
+        val mb = 1024 * 1024
+
+        fun readCineHttp(port: Int, rangeHeader: String?): Pair<String, ByteArray> {
+            java.net.Socket("127.0.0.1", port).use { sock ->
+                sock.soTimeout = 10_000
+                val req = buildString {
+                    append("GET /stream HTTP/1.1\r\n")
+                    append("Host: 127.0.0.1:$port\r\n")
+                    if (rangeHeader != null) append("Range: $rangeHeader\r\n")
+                    append("Connection: close\r\n\r\n")
+                }
+                sock.getOutputStream().write(req.toByteArray(StandardCharsets.US_ASCII))
+                sock.getOutputStream().flush()
+                val raw = sock.getInputStream().readBytes()
+                val sep = "\r\n\r\n".toByteArray(StandardCharsets.US_ASCII)
+                var headerEnd = -1
+                for (i in 0..(raw.size - sep.size)) {
+                    if (raw[i] == sep[0] && raw[i + 1] == sep[1] && raw[i + 2] == sep[2] && raw[i + 3] == sep[3]) {
+                        headerEnd = i
+                        break
+                    }
+                }
+                assertTrue("Valid HTTP header terminator expected", headerEnd > 0)
+                return String(raw, 0, headerEnd, StandardCharsets.US_ASCII) to raw.copyOfRange(headerEnd + 4, raw.size)
+            }
+        }
+
+        // 1. Single-part 9 MB (<8 GB) video on <=1.65 GB RAM TV tier (2 MB base -> 4 MB double-buffer)
+        val videoBytes = ByteArray(9 * mb) { idx -> ((idx * 37 + 13) and 0xFF).toByte() }
+        val fetchCounts = CopyOnWriteArrayList<Long>()
+        val cineA = com.cineflix.android.ui.player.CineScreenStreamServer(
+            engine = null,
+            localPrefetchBufferBytes = 2L * mb,
+            customRangeReader = { _, offset, count, _, _ ->
+                fetchCounts.add(count)
+                val end = (offset + count).toInt()
+                if (offset >= 0 && end <= videoBytes.size) videoBytes.copyOfRange(offset.toInt(), end) else null
+            }
+        )
+        try {
+            cineA.start(fileId = 601, totalSize = videoBytes.size.toLong(), mimeType = "video/mp4")
+
+            // Bounded 1.5 MB startup probe starts with fast 512 KB frame (512 KB -> 1 MB), NOT a blocking 2 MB read
+            val (probeHdr, probeBody) = readCineHttp(cineA.listeningPort, "bytes=0-${1536 * kb - 1}")
+            assertTrue(probeHdr.startsWith("HTTP/1.1 206"))
+            assertArrayEquals(videoBytes.copyOfRange(0, 1536 * kb), probeBody)
+            assertEquals(listOf(512L * kb, 1L * mb), fetchCounts.toList())
+
+            fetchCounts.clear()
+            // Full HTTP 200 stream without Range header follows universal 512KB -> 1MB -> 2MB -> 4MB -> 1.5MB ramp
+            val (fullHdr, fullBody) = readCineHttp(cineA.listeningPort, null)
+            assertTrue("GET without Range header must return HTTP 200 OK", fullHdr.startsWith("HTTP/1.1 200"))
+            assertArrayEquals(videoBytes, fullBody)
+            assertEquals(
+                listOf(512L * kb, 1L * mb, 2L * mb, 4L * mb, 1536L * kb),
+                fetchCounts.toList()
+            )
+        } finally {
+            cineA.stop(keepCacheForImmediateHandoff = true)
+        }
+
+        // 2. Multipart 2-part stream + mid-file seek cancellation on CineScreenStreamServer
+        val p1 = ByteArray(3 * mb) { idx -> ((idx * 11 + 3) and 0xFF).toByte() }
+        val p2 = ByteArray(3 * mb) { idx -> ((idx * 17 + 9) and 0xFF).toByte() }
+        val blockedAtSecondChunk = CountDownLatch(1)
+        val supersededLatch = CountDownLatch(1)
+        val cineB = com.cineflix.android.ui.player.CineScreenStreamServer(
+            engine = null,
+            localPrefetchBufferBytes = 4L * mb,
+            customRangeReader = { fileId, offset, count, _, isCancelled ->
+                if (fileId == 701 && offset == 512L * kb && supersededLatch.count > 0L) {
+                    blockedAtSecondChunk.countDown()
+                    val deadline = System.currentTimeMillis() + 5_000L
+                    while (System.currentTimeMillis() < deadline) {
+                        if (isCancelled?.invoke() == true) {
+                            supersededLatch.countDown()
+                            return@CineScreenStreamServer null
+                        }
+                        Thread.sleep(10L)
+                    }
+                }
+                val src = if (fileId == 701) p1 else p2
+                val end = (offset + count).toInt()
+                if (offset >= 0 && end <= src.size) src.copyOfRange(offset.toInt(), end) else null
+            }
+        )
+        try {
+            cineB.start(
+                fileId = 701,
+                totalSize = (p1.size + p2.size).toLong(),
+                mimeType = "video/x-matroska",
+                multipartParts = listOf(
+                    com.cineflix.android.ui.player.FilePart(701, p1.size.toLong()),
+                    com.cineflix.android.ui.player.FilePart(702, p2.size.toLong())
+                )
+            )
+            val pool = Executors.newFixedThreadPool(2)
+            try {
+                pool.submit { runCatching { readCineHttp(cineB.listeningPort, "bytes=0-") } }
+                assertTrue(blockedAtSecondChunk.await(5, TimeUnit.SECONDS))
+
+                // Seek across part boundary (2 MB into Part 1 -> through end of Part 2) cancels superseded 0- stream!
+                val seekStart = 2 * mb
+                val (seekHdr, seekBody) = readCineHttp(cineB.listeningPort, "bytes=$seekStart-")
+                assertTrue(seekHdr.startsWith("HTTP/1.1 206"))
+                assertTrue("CineScreen mid-stream seek must cancel superseded 0- stream", supersededLatch.await(2, TimeUnit.SECONDS))
+                val expected = (p1 + p2).copyOfRange(seekStart, p1.size + p2.size)
+                assertArrayEquals(expected, seekBody)
+            } finally {
+                pool.shutdownNow()
+            }
+        } finally {
+            cineB.stop(keepCacheForImmediateHandoff = true)
+        }
+    }
+
     private fun containsSubArray(haystack: ByteArray, needle: ByteArray): Boolean {
         if (needle.isEmpty() || haystack.size < needle.size) return false
         outer@ for (i in 0..(haystack.size - needle.size)) {

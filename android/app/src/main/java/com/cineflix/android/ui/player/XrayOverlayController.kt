@@ -386,7 +386,8 @@ class XrayOverlayController(
     @Volatile private var dpadDetected = false
 
     private val watchlistIds = HashSet<String>()
-    private var watchlistLoaded = false
+    @Volatile private var watchlistLoaded = false
+    private val watchlistInFlight = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
     private val panelView: LinearLayout
     private val tvHeaderTitle: TextView
@@ -1335,35 +1336,42 @@ class XrayOverlayController(
             Toast.makeText(activity, "Inicia sesión para guardar en Pendientes", Toast.LENGTH_SHORT).show()
             return
         }
+        if (!watchlistInFlight.add(canonicalCid)) {
+            return
+        }
         val currentlyIn = isInWatchlist(canonicalCid)
         scope.launch {
-            val ok = if (currentlyIn) {
-                deleteFromWatchlistServer(scopedPhone, canonicalCid)
-            } else {
-                postToWatchlistServer(scopedPhone, canonicalCid, item)
-            }
-            if (ok) {
-                synchronized(watchlistIds) {
-                    val raw = canonicalCid.removePrefix("tv_").removePrefix("mv_")
-                    if (currentlyIn) {
-                        watchlistIds.remove(canonicalCid)
-                        watchlistIds.remove(raw)
-                    } else {
-                        watchlistIds.add(canonicalCid)
+            try {
+                val ok = if (currentlyIn) {
+                    deleteFromWatchlistServer(scopedPhone, canonicalCid)
+                } else {
+                    postToWatchlistServer(scopedPhone, canonicalCid, item)
+                }
+                if (ok) {
+                    synchronized(watchlistIds) {
+                        val raw = canonicalCid.removePrefix("tv_").removePrefix("mv_")
+                        if (currentlyIn) {
+                            watchlistIds.remove(canonicalCid)
+                            watchlistIds.remove(raw)
+                        } else {
+                            watchlistIds.add(canonicalCid)
+                        }
+                    }
+                    withContext(Dispatchers.Main) {
+                        onWatchlistMutated?.invoke()
+                        if (isDestroyed) return@withContext
+                        val nowSaved = !currentlyIn
+                        buttonView.text = if (nowSaved) "✅ Pendientes" else "📌 + Pendientes"
+                        buttonView.setTextColor(Color.parseColor(if (nowSaved) "#A7F3D0" else "#EDE9FE"))
+                        Toast.makeText(
+                            activity,
+                            if (nowSaved) "➕ Añadido a Pendientes" else "Quitado de Pendientes",
+                            Toast.LENGTH_SHORT
+                        ).show()
                     }
                 }
-                withContext(Dispatchers.Main) {
-                    onWatchlistMutated?.invoke()
-                    if (isDestroyed) return@withContext
-                    val nowSaved = !currentlyIn
-                    buttonView.text = if (nowSaved) "✅ Pendientes" else "📌 + Pendientes"
-                    buttonView.setTextColor(Color.parseColor(if (nowSaved) "#A7F3D0" else "#EDE9FE"))
-                    Toast.makeText(
-                        activity,
-                        if (nowSaved) "➕ Añadido a Pendientes" else "Quitado de Pendientes",
-                        Toast.LENGTH_SHORT
-                    ).show()
-                }
+            } finally {
+                watchlistInFlight.remove(canonicalCid)
             }
         }
     }
@@ -1518,10 +1526,18 @@ class XrayOverlayController(
         }
         scope.launch {
             val bmp = downloadCircularThumbnail(url)
-            if (bmp != null && !isDestroyed) {
+            if (bmp != null) {
+                if (isDestroyed) {
+                    if (!bmp.isRecycled) bmp.recycle()
+                    return@launch
+                }
                 bitmapCache.put(url, bmp)
+                if (isDestroyed) {
+                    bitmapCache.evictAll()
+                    return@launch
+                }
                 withContext(Dispatchers.Main) {
-                    if (!isDestroyed) {
+                    if (!isDestroyed && !bmp.isRecycled) {
                         targetView.setImageBitmap(bmp)
                         fallbackView.visibility = View.GONE
                     }

@@ -468,9 +468,26 @@ class EglTranscodeSurface(
 
         if (eglDisplay !== EGL14.EGL_NO_DISPLAY) {
             try {
+                if (eglContext !== EGL14.EGL_NO_CONTEXT && eglSurface !== EGL14.EGL_NO_SURFACE) {
+                    EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)
+                }
+                if (oesProgram != 0) {
+                    GLES20.glDeleteProgram(oesProgram)
+                    oesProgram = 0
+                }
+                if (overlayProgram != 0) {
+                    GLES20.glDeleteProgram(overlayProgram)
+                    overlayProgram = 0
+                }
+                val texturesToDelete = intArrayOf(oesTextureId, overlayTextureId).filter { it != 0 }.toIntArray()
+                if (texturesToDelete.isNotEmpty()) {
+                    GLES20.glDeleteTextures(texturesToDelete.size, texturesToDelete, 0)
+                }
+                oesTextureId = 0
+                overlayTextureId = 0
+            } catch (_: Throwable) {}
+            try {
                 EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
-                if (oesProgram != 0) GLES20.glDeleteProgram(oesProgram)
-                if (overlayProgram != 0) GLES20.glDeleteProgram(overlayProgram)
             } catch (_: Throwable) {}
             try {
                 if (eglSurface !== EGL14.EGL_NO_SURFACE) {
@@ -575,6 +592,10 @@ class EglTranscodeSurface(
         GLES20.glLinkProgram(program)
         val linkStatus = IntArray(1)
         GLES20.glGetProgramiv(program, GLES20.GL_LINK_STATUS, linkStatus, 0)
+        GLES20.glDetachShader(program, vs)
+        GLES20.glDetachShader(program, fs)
+        GLES20.glDeleteShader(vs)
+        GLES20.glDeleteShader(fs)
         if (linkStatus[0] != GLES20.GL_TRUE) {
             val info = GLES20.glGetProgramInfoLog(program)
             GLES20.glDeleteProgram(program)

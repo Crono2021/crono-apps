@@ -121,6 +121,8 @@ class DlnaDiscoveryManager(private val context: Context) {
         activeScanJob?.cancel()
         listeners.clear()
         scope.cancel()
+        runCatching { httpClient.dispatcher.executorService.shutdown() }
+        runCatching { httpClient.connectionPool.evictAll() }
     }
 
     private suspend fun runDiscoveryCycle() {
@@ -139,6 +141,7 @@ class DlnaDiscoveryManager(private val context: Context) {
         }
 
         var socket: DatagramSocket? = null
+        var senderJob: Job? = null
         try {
             val lanIp = LanNetworkUtils.getBestLanIpv4(context)
             val slash24 = lanIp?.let { LanNetworkUtils.getSlash24Prefix(it) }
@@ -158,7 +161,7 @@ class DlnaDiscoveryManager(private val context: Context) {
             val multicastAddr = InetAddress.getByName(SSDP_ADDR)
 
             // Sender coroutine: 3 waves (multicast + broadcast + fast /24 unicast port 1900 sweep)
-            val senderJob = scope.launch {
+            senderJob = scope.launch {
                 // Wave 1 (0 ms): Multicast + Subnet Broadcast
                 sendMulticastAndBroadcastWave(activeSocket, multicastAddr, slash24)
 
@@ -203,10 +206,10 @@ class DlnaDiscoveryManager(private val context: Context) {
                 }
             }
 
-            senderJob.cancel()
         } catch (e: Exception) {
             Log.w(TAG, "DLNA scan cycle error: ${e.message}")
         } finally {
+            senderJob?.cancel()
             try { socket?.close() } catch (_: Exception) {}
             try {
                 if (multicastLock?.isHeld == true) {
@@ -289,7 +292,27 @@ class DlnaDiscoveryManager(private val context: Context) {
         }
     }
 
+    private fun isSafeLanLocationUrl(locationUrl: String): Boolean {
+        return try {
+            val uri = java.net.URI(locationUrl)
+            val scheme = uri.scheme?.lowercase() ?: return false
+            if (scheme != "http" && scheme != "https") return false
+            val host = uri.host?.takeIf { it.isNotBlank() } ?: return false
+            val addr = InetAddress.getByName(host)
+            (addr.isSiteLocalAddress || addr.isLinkLocalAddress) &&
+                !addr.isLoopbackAddress &&
+                !addr.isMulticastAddress &&
+                !addr.isAnyLocalAddress
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     private suspend fun inspectLocationUrl(locationUrl: String) {
+        if (!isSafeLanLocationUrl(locationUrl)) {
+            Log.w(TAG, "Ignoring non-LAN SSDP LOCATION URL: $locationUrl")
+            return
+        }
         fetchSemaphore.withPermit {
             try {
                 val req = Request.Builder()
@@ -301,7 +324,25 @@ class DlnaDiscoveryManager(private val context: Context) {
 
                 val xml = httpClient.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) return@withPermit
-                    resp.body?.string()
+                    val finalHost = resp.request.url.host
+                    if (!isSafeLanLocationUrl("http://$finalHost/")) return@withPermit
+                    val body = resp.body ?: return@withPermit
+                    val maxBytes = 512 * 1024
+                    val contentLength = body.contentLength()
+                    if (contentLength > maxBytes) return@withPermit
+                    val buf = java.io.ByteArrayOutputStream()
+                    val chunk = ByteArray(8192)
+                    var total = 0
+                    body.byteStream().use { input ->
+                        while (true) {
+                            val read = input.read(chunk)
+                            if (read <= 0) break
+                            total += read
+                            if (total > maxBytes) return@withPermit
+                            buf.write(chunk, 0, read)
+                        }
+                    }
+                    buf.toString(StandardCharsets.UTF_8.name())
                 } ?: return@withPermit
 
                 val device = UpnpXmlParser.parseDeviceDescription(xml, locationUrl) ?: return@withPermit

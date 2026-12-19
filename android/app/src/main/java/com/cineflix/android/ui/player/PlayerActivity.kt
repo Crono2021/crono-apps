@@ -68,6 +68,7 @@ import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.upstream.DefaultAllocator
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
@@ -77,11 +78,91 @@ import java.lang.ref.WeakReference
 
 private typealias CachedTrackOption = CastSessionCoordinator.CastTrackOption
 
+/**
+ * Subclasses [androidx.media3.exoplayer.DefaultLoadControl] directly (never Kotlin interface `by` delegation,
+ * since Media3 1.7 `LoadControl` declares lifecycle methods as Java `default` methods throwing `IllegalStateException`)
+ * so playback:
+ *  1. Inherits all native [androidx.media3.exoplayer.DefaultLoadControl] lifecycle methods (`onPrepared`,
+ *     `onTracksSelected`, `getBackBufferDurationUs`, `retainBackBufferFromKeyframe`, `shouldContinueLoading`,
+ *     `shouldContinuePreloading`, `onStopped`, `onReleased`, `getAllocator`) without delegation gaps.
+ *  2. Always starts or resumes draining when `DefaultAllocator` reaches `85%` of [targetBufferBytes],
+ *     making both OOM (`prioritizeTimeOverSizeThresholds = false`) and high-bitrate rebuffer deadlocks
+ *     (`v70`) mathematically impossible on 32-bit `<= 2 GB` TVs as well as `>= 4 GB` phones/TVs.
+ *  3. Dynamically adapts `(bufferForPlaybackUs, bufferForPlaybackAfterRebufferUs)` to the resolved
+ *     stream bitrate (`1.5 s / 2.8 s` on light streams up to `3.8–4.5 s / 5.5–6.5 s` on `> 15 Mbps`).
+ */
+internal class AdaptiveByteSafeLoadControl(
+    private val allocator: DefaultAllocator,
+    minBufferMs: Int,
+    maxBufferMs: Int,
+    initialBufferForPlaybackMs: Int,
+    initialBufferForPlaybackAfterRebufferMs: Int,
+    val targetBufferBytes: Int,
+    prioritizeTimeOverSizeThresholds: Boolean = false,
+    backBufferDurationMs: Int = DEFAULT_BACK_BUFFER_DURATION_MS,
+    retainBackBufferFromKeyframe: Boolean = DEFAULT_RETAIN_BACK_BUFFER_FROM_KEYFRAME
+) : androidx.media3.exoplayer.DefaultLoadControl(
+    allocator,
+    maxOf(minBufferMs, initialBufferForPlaybackMs.coerceAtLeast(500), initialBufferForPlaybackAfterRebufferMs.coerceAtLeast(1_000)),
+    maxOf(
+        maxBufferMs,
+        maxOf(minBufferMs, initialBufferForPlaybackMs.coerceAtLeast(500), initialBufferForPlaybackAfterRebufferMs.coerceAtLeast(1_000))
+    ),
+    initialBufferForPlaybackMs.coerceAtLeast(500),
+    initialBufferForPlaybackAfterRebufferMs.coerceAtLeast(1_000),
+    targetBufferBytes,
+    prioritizeTimeOverSizeThresholds,
+    backBufferDurationMs.coerceAtLeast(0),
+    retainBackBufferFromKeyframe
+) {
+
+    val byteSafetyThresholdBytes: Long =
+        if (targetBufferBytes > 0 && !prioritizeTimeOverSizeThresholds) {
+            ((targetBufferBytes.toLong() * 85L) / 100L).coerceAtLeast(1L)
+        } else {
+            Long.MAX_VALUE
+        }
+
+    @Volatile
+    private var adaptiveForPlaybackUs: Long = initialBufferForPlaybackMs.coerceAtLeast(500) * 1_000L
+
+    @Volatile
+    private var adaptiveAfterRebufferUs: Long = initialBufferForPlaybackAfterRebufferMs.coerceAtLeast(1_000) * 1_000L
+
+    fun getBufferForPlaybackMs(): Long = adaptiveForPlaybackUs / 1_000L
+
+    fun getBufferForPlaybackAfterRebufferMs(): Long = adaptiveAfterRebufferUs / 1_000L
+
+    fun updateEstimatedBitrate(estimatedBitrateBps: Long) {
+        val (playbackMs, rebufferMs) =
+            StorageAndRamHygiene.computeAdaptivePlaybackBufferThresholdsMs(estimatedBitrateBps)
+        adaptiveForPlaybackUs = playbackMs.toLong() * 1_000L
+        adaptiveAfterRebufferUs = rebufferMs.toLong() * 1_000L
+    }
+
+    override fun shouldStartPlayback(parameters: androidx.media3.exoplayer.LoadControl.Parameters): Boolean {
+        if (allocator.totalBytesAllocated.toLong() >= byteSafetyThresholdBytes) {
+            return true
+        }
+        val playoutBufferedUs = androidx.media3.common.util.Util.getPlayoutDurationForMediaDuration(
+            parameters.bufferedDurationUs,
+            parameters.playbackSpeed
+        )
+        val baseThresholdUs = if (parameters.rebuffering) adaptiveAfterRebufferUs else adaptiveForPlaybackUs
+        val effectiveThresholdUs = if (parameters.targetLiveOffsetUs != C.TIME_UNSET && parameters.targetLiveOffsetUs > 0L) {
+            minOf(baseThresholdUs, parameters.targetLiveOffsetUs / 2L)
+        } else {
+            baseThresholdUs
+        }
+        return effectiveThresholdUs <= 0L || playoutBufferedUs >= effectiveThresholdUs
+    }
+}
+
 class PlayerActivity : AppCompatActivity() {
 
     private var player: ExoPlayer? = null
     private var playerAllocator: DefaultAllocator? = null
-    private var proxyServer: StreamProxyServer? = null
+    private var adaptiveLoadControl: AdaptiveByteSafeLoadControl? = null
     private var localStreamServer: LocalStreamServer? = null
     private var multipartParts: List<FilePart>? = null
     private var xrayController: XrayOverlayController? = null
@@ -128,6 +209,34 @@ class PlayerActivity : AppCompatActivity() {
     private var isReleasingOrRecoveringPlayer = false
     private var hasRenderedLiveVideoFrame = false
     private var mutedPendingInitialLiveSeek = false
+    private var blackVideoRecoveryAttempts = 0
+    private var lastPlayUrlStartOffsetMs = 0L
+    private var seekAfterFirstFrameMs: Long? = null
+    private var unmuteOnNextReadyAfterRecovery = false
+    private val blackVideoWatchdogHandler = Handler(Looper.getMainLooper())
+    private val errorRetryHandler = Handler(Looper.getMainLooper())
+    private val blackVideoWatchdogRunnable = Runnable {
+        checkAndRecoverBlackVideoIfNeeded()
+    }
+    private val firstFrameRecoveryFallbackRunnable = Runnable {
+        if (!isFinishing && !isDestroyed) {
+            seekAfterFirstFrameMs = null
+            unmuteOnNextReadyAfterRecovery = false
+            if (mutedPendingInitialLiveSeek) {
+                mutedPendingInitialLiveSeek = false
+                player?.volume = 1f
+            }
+        }
+    }
+    private val postRecoveryUnmuteRunnable = Runnable {
+        if (!isFinishing && !isDestroyed) {
+            unmuteOnNextReadyAfterRecovery = false
+            if (mutedPendingInitialLiveSeek) {
+                mutedPendingInitialLiveSeek = false
+                player?.volume = 1f
+            }
+        }
+    }
     private var hasSeenDpadInput = false
 
     private fun isTvOrDpadActive(): Boolean {
@@ -159,6 +268,7 @@ class PlayerActivity : AppCompatActivity() {
     private var releasedWhileBackgrounded = false
     private val backgroundReleaseHandler = Handler(Looper.getMainLooper())
     private val backgroundIdleReleaseRunnable = Runnable {
+        TelegramEngine.getInstance(applicationContext).onAppBackgrounded()
         releaseHeavyResourcesWhileBackgrounded()
     }
 
@@ -219,6 +329,18 @@ class PlayerActivity : AppCompatActivity() {
     private var decoderErrorRetryCount = 0
     private var lastIoErrorTimeMs = 0L
 
+    // Adaptive bitrate, alternative stream versions & fluid-switch banner state
+    private var alternativeVersions: List<AlternativeStreamVersion> = emptyList()
+    private var btnSwitchFluidVersion: TextView? = null
+    private var activeFluidSuggestion: AlternativeStreamVersion? = null
+    private var hasCompletedInitialReady = false
+    private var hasCompletedReadySinceLastSeek = false
+    private var lastUserSeekOrStartAtMs = 0L
+    private var lastReadyEnteredAtMs = 0L
+    private var consecutiveNetworkRebufferCount = 0
+    private var lastRebufferCountedAtMs = 0L
+    private var fluidSwitchAutoTriggeredOnError = false
+
     // Unified Cast (Google Cast + Native DLNA Smart TVs: Samsung Tizen, LG webOS, Sony, Hisense, Roku)
     private var castContext: CastContext? = null
     private var sessionManager: SessionManager? = null
@@ -233,6 +355,9 @@ class PlayerActivity : AppCompatActivity() {
     private var lastCastPositionMs: Long = 0L
     private var pendingGoogleCastStartMs: Long = 0L
     private val googleCastLoadGeneration = java.util.concurrent.atomic.AtomicInteger(0)
+    private var googleCastLoadJob: Job? = null
+    private val dlnaLaunchGeneration = java.util.concurrent.atomic.AtomicInteger(0)
+    private var dlnaLaunchJob: Job? = null
     private var pendingGoogleCastRouteAfterEnd: MediaRouter.RouteInfo? = null
     private var suppressLocalResumeOnCastEnd = false
     private var unifiedTvDiscovery: UnifiedTvDiscoveryManager? = null
@@ -240,11 +365,13 @@ class PlayerActivity : AppCompatActivity() {
         get() = CastSessionCoordinator.dlnaController
     private var castUiListener: CastSessionCoordinator.PlayerUiListener? = null
     private var activeCastDialog: android.app.Dialog? = null
+    private var activeTrackDialog: android.app.Dialog? = null
     private var castWakeLock: PowerManager.WakeLock? = null
     private var castWifiLock: WifiManager.WifiLock? = null
     private var storedSevenZipArchive = false
     private var isDetachingKeepCastAlive = false
     private var localProgressTrackingStarted = false
+    private var localProgressTrackingJob: Job? = null
 
 
     private var cachedAudioOptions: List<CachedTrackOption> = emptyList()
@@ -262,6 +389,7 @@ class PlayerActivity : AppCompatActivity() {
     private var userSelectedSubtitleTrackNum: Int? = null
     private var isApplyingStoredExoTrackOverrides = false
     private var forceCastStereoSession = false
+    private var forceSoftwareVideoForCurrentItem = false
 
     companion object {
         const val EXTRA_MULTIPART_JSON = "multipart_json"
@@ -307,14 +435,222 @@ class PlayerActivity : AppCompatActivity() {
         const val EXTRA_XRAY_MEDIA_TYPE         = "xray_media_type"
         const val EXTRA_XRAY_CLEAN_TITLE        = "xray_clean_title"
         const val EXTRA_IS_KIDS_PROFILE         = "is_kids_profile"
+        const val EXTRA_ALTERNATIVE_VERSIONS_JSON = "alternative_versions_json"
+        const val EXTRA_ESTIMATED_BITRATE_MBPS    = "estimated_bitrate_mbps"
+
+        internal data class AlternativeStreamVersion(
+            val fileId: Int,
+            val msgId: Long,
+            val chatId: Long,
+            val fileSize: Long,
+            val mimeType: String,
+            val fileName: String,
+            val label: String,
+            val estimatedMbps: Double,
+            val isHevc: Boolean,
+            val isHdrOrMain10: Boolean,
+            val height: Int,
+            val multipartJson: String? = null
+        )
+
+        internal fun parseAlternativeVersionsJson(rawJson: String?): List<AlternativeStreamVersion> {
+            if (rawJson.isNullOrBlank()) return emptyList()
+            return try {
+                val arr = org.json.JSONArray(rawJson)
+                val out = ArrayList<AlternativeStreamVersion>(arr.length())
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val fid = obj.optInt("fileId", 0)
+                    val mid = obj.optLong("msgId", 0L)
+                    val cid = obj.optLong("chatId", 0L)
+                    val sz = obj.optLong("fileSize", obj.optLong("size", 0L))
+                    val mpArr = obj.optJSONArray("multipartParts")
+                    val mpStr = when {
+                        mpArr != null && mpArr.length() > 0 -> mpArr.toString()
+                        else -> obj.optString("multipartJson", "").takeIf { it.isNotBlank() && it != "null" }
+                    }
+                    if (fid <= 0 && mid == 0L && mpStr.isNullOrBlank()) continue
+                    val fname = obj.optString("fileName", "")
+                    val lbl = obj.optString("label", fname).ifBlank { "Versión fluida" }
+                    val mime = obj.optString("mimeType", "video/mp4").ifBlank { "video/mp4" }
+                    val mbps = obj.optDouble("estimatedMbps", 0.0).let { if (it.isFinite() && it > 0.0) it else 0.0 }
+                    val upperProbe = "$fname $lbl".uppercase(java.util.Locale.ROOT)
+                    val isHevc = obj.optBoolean(
+                        "isHevc",
+                        Regex("\\b(HEVC|H\\.?265|X265)\\b").containsMatchIn(upperProbe)
+                    )
+                    val isMain10 = obj.optBoolean(
+                        "isHdrOrMain10",
+                        Regex("\\b(10BIT|10-BIT|MAIN10|HDR|HDR10|DV|DOVI|DOLBY\\.?VISION)\\b").containsMatchIn(upperProbe)
+                    )
+                    val h = obj.optInt("height", if (upperProbe.contains("2160P") || upperProbe.contains("4K")) 2160 else 1080)
+                    out.add(
+                        AlternativeStreamVersion(
+                            fileId = fid,
+                            msgId = mid,
+                            chatId = cid,
+                            fileSize = sz,
+                            mimeType = mime,
+                            fileName = fname,
+                            label = lbl,
+                            estimatedMbps = mbps,
+                            isHevc = isHevc,
+                            isHdrOrMain10 = isMain10,
+                            height = h,
+                            multipartJson = mpStr
+                        )
+                    )
+                }
+                out
+            } catch (e: Exception) {
+                Log.w(TAG, "parseAlternativeVersionsJson warning: ${e.message}")
+                emptyList()
+            }
+        }
+
+        internal fun selectBestFluidAlternative(
+            alternatives: List<AlternativeStreamVersion>,
+            currentFileId: Int,
+            currentMsgId: Long,
+            currentEstimatedMbps: Double,
+            maxTargetMbps: Double = 15.0,
+            durationMsHint: Long = 0L,
+            hwHevcSupported: Boolean = true,
+            hwMain10Supported: Boolean = true,
+            maxHwHeight: Int = 2160
+        ): AlternativeStreamVersion? {
+            if (alternatives.isEmpty()) return null
+            val durSec = if (durationMsHint >= 60_000L) durationMsHint / 1000.0 else 6600.0
+
+            fun effectiveMbps(alt: AlternativeStreamVersion): Double {
+                if (alt.estimatedMbps > 0.0) return alt.estimatedMbps
+                if (alt.fileSize > 0L) {
+                    return (alt.fileSize.toDouble() * 8.0) / (durSec * 1_000_000.0)
+                }
+                return 0.0
+            }
+
+            val candidates = alternatives.filter { alt ->
+                val sameFile = (alt.fileId > 0 && alt.fileId == currentFileId) ||
+                    (alt.msgId != 0L && alt.msgId == currentMsgId)
+                if (sameFile) return@filter false
+                if (!hwHevcSupported && alt.isHevc) return@filter false
+                if (!hwMain10Supported && alt.isHdrOrMain10) return@filter false
+                if (alt.height > maxHwHeight) return@filter false
+                val mbps = effectiveMbps(alt)
+                if (mbps <= 0.0) return@filter alt.fileSize in 1L..(8L * 1024L * 1024L * 1024L)
+                val lighterThanCurrent = currentEstimatedMbps <= 0.0 || mbps < (currentEstimatedMbps * 0.82)
+                lighterThanCurrent && mbps <= maxTargetMbps
+            }
+            if (candidates.isEmpty()) return null
+
+            return candidates.sortedWith(
+                compareBy<AlternativeStreamVersion> { alt ->
+                    // Prefer single-part H.264/MP4 <= 12.5 Mbps first, then highest quality within cap
+                    if (!alt.multipartJson.isNullOrBlank()) 1 else 0
+                }.thenBy { alt ->
+                    if (alt.isHdrOrMain10) 1 else 0
+                }.thenBy { alt ->
+                    val m = effectiveMbps(alt)
+                    if (m <= 12.5) 0 else 1
+                }.thenByDescending { alt ->
+                    effectiveMbps(alt)
+                }
+            ).firstOrNull()
+        }
+
+        internal fun isVideoDecoderCapabilitiesFailure(error: androidx.media3.common.PlaybackException): Boolean {
+            if (error is androidx.media3.exoplayer.ExoPlaybackException &&
+                error.type == androidx.media3.exoplayer.ExoPlaybackException.TYPE_RENDERER
+            ) {
+                val rendererMime = error.rendererFormat?.sampleMimeType
+                if (rendererMime != null && !androidx.media3.common.MimeTypes.isVideo(rendererMime)) {
+                    return false
+                }
+                if (rendererMime != null && androidx.media3.common.MimeTypes.isVideo(rendererMime)) {
+                    if (error.errorCode == androidx.media3.common.PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ||
+                        error.errorCode == androidx.media3.common.PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES ||
+                        error.errorCode == androidx.media3.common.PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED
+                    ) {
+                        return true
+                    }
+                }
+            }
+            val topMsg = error.message.orEmpty()
+            if (topMsg.contains("MediaCodecVideoDecoderException", ignoreCase = true) ||
+                topMsg.contains("NO_EXCEEDS_CAPABILITIES", ignoreCase = true)
+            ) {
+                return true
+            }
+            var cur: Throwable? = error.cause
+            var depth = 0
+            while (cur != null && depth < 6) {
+                if (cur is androidx.media3.exoplayer.video.MediaCodecVideoDecoderException ||
+                    cur.javaClass.name.contains("MediaCodecVideoDecoderException")
+                ) {
+                    return true
+                }
+                if (cur is androidx.media3.exoplayer.mediacodec.MediaCodecRenderer.DecoderInitializationException) {
+                    val initMime = cur.mimeType
+                    if (initMime != null && androidx.media3.common.MimeTypes.isVideo(initMime)) {
+                        return true
+                    }
+                }
+                val msg = cur.message.orEmpty()
+                if (msg.contains("NO_EXCEEDS_CAPABILITIES", ignoreCase = true)) {
+                    return true
+                }
+                cur = cur.cause
+                depth++
+            }
+            return false
+        }
+
+        internal fun shouldSuggestFluidSwitchOnRebuffer(
+            consecutiveRebuffers: Int,
+            requiredMbps: Double,
+            measuredMbps: Double
+        ): Boolean {
+            if (consecutiveRebuffers < 2 || requiredMbps <= 0.0) return false
+            if (measuredMbps <= 0.0) return requiredMbps >= 10.0
+            // Matroska/MP4 VBR action peaks routinely exceed 1.2x average bitrate
+            return measuredMbps < (requiredMbps * 1.2)
+        }
 
         private const val TAG = "PlayerActivity"
         private const val BACKGROUND_IDLE_RELEASE_MS = 45_000L
         private const val LIVE_TV_AUTO_ADVANCE_TIMEOUT_MS = 35_000L
+        private const val BLACK_VIDEO_WATCHDOG_MS = 3_500L
+        private const val FIRST_FRAME_RECOVERY_FALLBACK_MS = 6_000L
+        private const val POST_RECOVERY_UNMUTE_FALLBACK_MS = 1_500L
 
         @Volatile private var crashHandlerInstalled = false
         @Volatile private var activePlayerRef: WeakReference<PlayerActivity>? = null
         @Volatile private var lastLaunchDispatchedAtElapsedMs: Long = 0L
+
+        internal fun resolvePreferredSeekParameters(isLiveTvMode: Boolean): SeekParameters =
+            if (isLiveTvMode) SeekParameters.PREVIOUS_SYNC else SeekParameters.CLOSEST_SYNC
+
+        internal fun shouldTriggerBlackVideoRecovery(
+            hasRenderedFirstFrame: Boolean,
+            isAnyCastActive: Boolean,
+            isFinishingOrDestroyed: Boolean,
+            isReleasingOrRecovering: Boolean,
+            isActivityPaused: Boolean,
+            playbackState: Int,
+            playWhenReady: Boolean,
+            hasSelectedVideoTrack: Boolean,
+            startedWithNonZeroOffset: Boolean,
+            currentPositionMs: Long,
+            recoveryAttempts: Int
+        ): Boolean {
+            if (hasRenderedFirstFrame) return false
+            if (isAnyCastActive || isFinishingOrDestroyed || isReleasingOrRecovering || isActivityPaused) return false
+            if (playbackState != Player.STATE_READY || !playWhenReady) return false
+            if (!hasSelectedVideoTrack) return false
+            if (recoveryAttempts >= 1) return false
+            return startedWithNonZeroOffset || currentPositionMs > 3_000L
+        }
 
         internal fun shouldLockSeekForPlayback(
             isLiveTvMode: Boolean,
@@ -489,20 +825,55 @@ class PlayerActivity : AppCompatActivity() {
             }
         }
 
-        /**
-         * When `PlayerActivity` is already docked in a 16:9 Picture-in-Picture window over `#cf-livetv-view`
-         * and the user zaps to another Live TV channel (without clicking "Volver al directo" to expand),
-         * switches the stream directly in-process on the existing PiP instance so Android WindowManager
-         * never yanks the user out of the guide or spawns a duplicate Activity!
-         */
-        fun dispatchNewIntentToActivePipIfStayInPip(newIntent: Intent): Boolean {
+        internal fun shouldRouteNewIntentInProcess(
+            isInstanceAlive: Boolean,
+            isInPipMode: Boolean,
+            isAnyCastActive: Boolean,
+            isActivityPausedForLifecycle: Boolean,
+            isNewIntentLive: Boolean,
+            expandFromPip: Boolean,
+            liveTvZapPending: Boolean,
+            liveTvAutoAdvancePending: Boolean
+        ): Boolean {
+            if (!isInstanceAlive) return false
+            if (isInPipMode) {
+                return !isAnyCastActive && isNewIntentLive && !expandFromPip
+            }
+            return !isActivityPausedForLifecycle &&
+                (isNewIntentLive || liveTvZapPending || liveTvAutoAdvancePending)
+        }
+
+        fun isWaitingForHeadlessLiveTvTransition(): Boolean {
             val instance = activePlayerRef?.get() ?: return false
             if (instance.isFinishing || instance.isDestroyed || instance.isCleanedUp) return false
-            if (!instance.isInPipModeCompat() || instance.isAnyCastActive()) return false
+            return instance.liveTvZapPending || instance.liveTvAutoAdvancePending
+        }
+
+        /**
+         * Routes Live TV zaps and automatic program transitions directly in-process to the
+         * existing `PlayerActivity` when it is either docked in PiP (stay-in-PiP) or already
+         * running fullscreen in the foreground — avoiding Android 14/15 Background Activity Launch
+         * (BAL) drops when `MainActivity` is stopped in the background.
+         */
+        fun dispatchNewIntentToActivePlayerInProcess(newIntent: Intent): Boolean {
+            val instance = activePlayerRef?.get() ?: return false
+            val alive = !instance.isFinishing && !instance.isDestroyed && !instance.isCleanedUp
             val isLive = newIntent.getBooleanExtra(EXTRA_IS_LIVE_TV, false) ||
                 newIntent.getBooleanExtra(EXTRA_IS_PREMIERE_LOCKED, false)
             val expandFromPip = newIntent.getBooleanExtra(EXTRA_LIVE_TV_EXPAND_FROM_PIP, false)
-            if (!isLive || expandFromPip) return false
+            if (!shouldRouteNewIntentInProcess(
+                    isInstanceAlive = alive,
+                    isInPipMode = instance.isInPipModeCompat(),
+                    isAnyCastActive = instance.isAnyCastActive(),
+                    isActivityPausedForLifecycle = instance.isActivityPausedForLifecycle,
+                    isNewIntentLive = isLive,
+                    expandFromPip = expandFromPip,
+                    liveTvZapPending = instance.liveTvZapPending,
+                    liveTvAutoAdvancePending = instance.liveTvAutoAdvancePending
+                )
+            ) {
+                return false
+            }
 
             if (Looper.myLooper() == Looper.getMainLooper()) {
                 instance.onNewIntent(newIntent)
@@ -514,6 +885,16 @@ class PlayerActivity : AppCompatActivity() {
                 }
             }
             return true
+        }
+
+        /**
+         * Kept for backward compatibility; delegates to [dispatchNewIntentToActivePlayerInProcess]
+         * when docked in Picture-in-Picture.
+         */
+        fun dispatchNewIntentToActivePipIfStayInPip(newIntent: Intent): Boolean {
+            val instance = activePlayerRef?.get() ?: return false
+            if (!instance.isInPipModeCompat()) return false
+            return dispatchNewIntentToActivePlayerInProcess(newIntent)
         }
 
         private fun installGlobalCrashHandlerOnce(appContext: Context) {
@@ -547,7 +928,9 @@ class PlayerActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        StorageAndRamHygiene.init(applicationContext)
         activePlayerRef = WeakReference(this)
+        installGlobalCrashHandlerOnce(applicationContext)
 
         // Pantalla completa extrema
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -571,6 +954,10 @@ class PlayerActivity : AppCompatActivity() {
             override fun handleOnBackPressed() {
                 when {
                     xrayController?.onBackPressed() == true -> return
+                    controlsVisible && !isAnyCastActive() -> {
+                        hideControls()
+                        return
+                    }
                     isAnyCastActive() -> returnToCatalogWhileCasting()
                     isLiveTvMode && tryEnterLiveTvPictureInPicture() -> return
                     else -> finish()
@@ -628,10 +1015,7 @@ class PlayerActivity : AppCompatActivity() {
         currentTitle = title
         currentFileId = initialFileId
         forceCastStereoSession = false
-        getSharedPreferences("CineflixPrefs", Context.MODE_PRIVATE)
-            .edit()
-            .putBoolean("force_software_audio", true)
-            .apply()
+        forceSoftwareVideoForCurrentItem = false
 
         val attachRequested = intent.getBooleanExtra(EXTRA_ATTACH_ACTIVE_CAST, false)
         if (CastSessionCoordinator.isCastingActive &&
@@ -645,17 +1029,21 @@ class PlayerActivity : AppCompatActivity() {
             }
         }
 
-        installGlobalCrashHandlerOnce(applicationContext)
-
         Log.i(TAG, "▶ onCreate: fileId=$initialFileId fileSize=$initialFileSize mimeType=$mimeType title=$title contentId=$contentId")
         val chatId = intent.getLongExtra(EXTRA_CHAT_ID, 0L)
         val msgId  = intent.getLongExtra(EXTRA_MSG_ID, 0L)
-        val useNodeJsProxy = intent.getBooleanExtra("USE_NODEJS_PROXY", false)
 
         introSkipped = false
         nextEpisodeTriggered = false
         hasRenderedLiveVideoFrame = false
         mutedPendingInitialLiveSeek = false
+        blackVideoRecoveryAttempts = 0
+        lastPlayUrlStartOffsetMs = 0L
+        seekAfterFirstFrameMs = null
+        unmuteOnNextReadyAfterRecovery = false
+        blackVideoWatchdogHandler.removeCallbacksAndMessages(null)
+        alternativeVersions = parseAlternativeVersionsJson(intent.getStringExtra(EXTRA_ALTERNATIVE_VERSIONS_JSON))
+        resetFluidRebufferTracking()
         loadingSpinner.visibility = View.VISIBLE
 
         applySpecialPlaybackModesFromIntent(intent, phone, contentId, season, episode, title)
@@ -731,34 +1119,28 @@ class PlayerActivity : AppCompatActivity() {
                     }
 
                 val ramBudget = StorageAndRamHygiene.resolvePlayerRamBudget(this@PlayerActivity)
-                val port: Int
-                val localStreamUrl: String
                 var inspectedDurMs = 0L
-                if (useNodeJsProxy) {
-                    port = 3000
-                    localStreamUrl = "http://127.0.0.1:3000/stream"
-                    Log.i(TAG, "- Using NodeJS StreamProxyServer on port 3000")
-                } else {
-                    val lss = LocalStreamServer(engine, localPrefetchBufferBytes = ramBudget.localServerPrefetchBytes)
-                    val lssUrl = lss.start(
-                        fileId = resolvedFileId,
-                        totalSize = currentEffectiveFileSize,
-                        mimeType = mimeType,
-                        multipartParts = resolvedParts,
-                        storedSevenZip = storedSevenZip,
-                        archiveError = { message ->
-                            runOnUiThread {
-                                if (!isFinishing && !isDestroyed) {
-                                    Toast.makeText(this@PlayerActivity, message, Toast.LENGTH_LONG).show()
-                                    finish()
-                                }
+                val p = jsProgress?.toFloatOrNull()?.toInt() ?: 0
+                val lss = LocalStreamServer(engine, localPrefetchBufferBytes = ramBudget.localServerPrefetchBytes)
+                val localStreamUrl = lss.start(
+                    fileId = resolvedFileId,
+                    totalSize = currentEffectiveFileSize,
+                    mimeType = mimeType,
+                    multipartParts = resolvedParts,
+                    storedSevenZip = storedSevenZip,
+                    archiveError = { message ->
+                        runOnUiThread {
+                            if (!isFinishing && !isDestroyed) {
+                                Toast.makeText(this@PlayerActivity, message, Toast.LENGTH_LONG).show()
+                                finish()
                             }
                         }
-                    )
-                    localStreamServer = lss
-                    localStreamUrl = lssUrl
-                    port = lss.listeningPort
-                    Log.i(TAG, "✨ LocalStreamServer iniciado para reproducción: $localStreamUrl en puerto $port (localPrefetch=${ramBudget.localServerPrefetchBytes / 1024}KB)")
+                    }
+                )
+                localStreamServer = lss
+                val port = lss.listeningPort
+                Log.i(TAG, "✨ LocalStreamServer iniciado para reproducción: $localStreamUrl en puerto $port (localPrefetch=${ramBudget.localServerPrefetchBytes / 1024}KB)")
+                if (isLiveTvMode && p > 5) {
                     inspectedDurMs = withTimeoutOrNull(4_500L) {
                         withContext(Dispatchers.IO) { lss.inspectInitialDurationMs() }
                     } ?: 0L
@@ -767,17 +1149,17 @@ class PlayerActivity : AppCompatActivity() {
                         lastKnownLocalDurationMs = inspectedDurMs
                         CastSessionCoordinator.updateKnownDurationMs(inspectedDurMs)
                     }
-                    val updatedSz = lss.getEffectiveSizeBytes()
-                    if (updatedSz > currentEffectiveFileSize && resolvedParts.isNullOrEmpty()) {
-                        currentEffectiveFileSize = updatedSz
-                    }
-                    prewarmMatroskaTrackCatalog(lss)
                 }
+                val updatedSz = lss.getEffectiveSizeBytes()
+                if (updatedSz > currentEffectiveFileSize && resolvedParts.isNullOrEmpty()) {
+                    currentEffectiveFileSize = updatedSz
+                }
+                syncAdaptiveLoadControlBitrate()
+                prewarmMatroskaTrackCatalog(lss)
                 currentPlayUrl = localStreamUrl
                 val wifiIp = LanNetworkUtils.getBestLanIpv4(this@PlayerActivity)
                 castStreamUrl = if (wifiIp != null && port > 0) "http://$wifiIp:$port/stream/cast.mp4" else null
 
-                val p = jsProgress?.toFloatOrNull()?.toInt() ?: 0
                 if (autoContinueCastTarget != null) {
                     loadingSpinner.visibility = View.VISIBLE
                     startSeekBarUpdater()
@@ -911,6 +1293,220 @@ class PlayerActivity : AppCompatActivity() {
             v.scaleY = if (hasFocus) 1.07f else 1.0f
             scheduleHideControls()
         }
+
+        val fluidBgNormal = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dpToPx(24).toFloat()
+            setColor(Color.parseColor("#EB161229"))
+            setStroke(dpToPx(2), Color.parseColor("#F59E0B"))
+        }
+        val fluidBgFocused = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dpToPx(24).toFloat()
+            setColor(Color.parseColor("#F57C3AED"))
+            setStroke(dpToPx(2), Color.WHITE)
+        }
+        val fluidBtn = TextView(this).apply {
+            id = View.generateViewId()
+            text = "⚡ Cambiar a versión fluida"
+            setTextColor(Color.WHITE)
+            setTypeface(typeface, Typeface.BOLD)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setPadding(dpToPx(18), dpToPx(11), dpToPx(18), dpToPx(11))
+            background = fluidBgNormal
+            isFocusable = true
+            isFocusableInTouchMode = false
+            isClickable = true
+            nextFocusDownId = R.id.seek_bar
+            nextFocusUpId = R.id.btn_play_pause
+            nextFocusLeftId = R.id.btn_play_pause
+            elevation = dpToPx(24).toFloat()
+            translationZ = dpToPx(24).toFloat()
+            visibility = View.GONE
+            setOnFocusChangeListener { target, hasFocus ->
+                target.background = if (hasFocus) fluidBgFocused else fluidBgNormal
+                target.scaleX = if (hasFocus) 1.06f else 1.0f
+                target.scaleY = if (hasFocus) 1.06f else 1.0f
+            }
+            setOnClickListener {
+                val chosen = activeFluidSuggestion ?: pickBestFluidAlternativeForLocalOrCast(maxMbps = 18.0, requireDeviceHwCompatible = true)
+                if (chosen != null) {
+                    switchToAlternativeVersionAtCurrentPosition(chosen)
+                } else {
+                    hideFluidVersionSwitchButton()
+                }
+            }
+        }
+        val fluidLp = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.BOTTOM or Gravity.END
+        ).apply {
+            marginEnd = dpToPx(26)
+            bottomMargin = dpToPx(104)
+        }
+        rootFrame.addView(fluidBtn, fluidLp)
+        btnSwitchFluidVersion = fluidBtn
+    }
+
+    private fun resetFluidRebufferTracking() {
+        hasCompletedInitialReady = false
+        hasCompletedReadySinceLastSeek = false
+        lastUserSeekOrStartAtMs = System.currentTimeMillis()
+        lastReadyEnteredAtMs = 0L
+        consecutiveNetworkRebufferCount = 0
+        lastRebufferCountedAtMs = 0L
+        fluidSwitchAutoTriggeredOnError = false
+        activeFluidSuggestion = null
+        hideFluidVersionSwitchButton()
+    }
+
+    private fun hideFluidVersionSwitchButton() {
+        btnSwitchFluidVersion?.let { btn ->
+            btn.animate().cancel()
+            btn.visibility = View.GONE
+        }
+        if (::btnForward.isInitialized) btnForward.nextFocusDownId = R.id.seek_bar
+        if (::btnResize.isInitialized) btnResize.nextFocusUpId = R.id.seek_bar
+        if (::btnReportError.isInitialized) {
+            btnReportError.nextFocusUpId = R.id.seek_bar
+            btnReportError.nextFocusRightId = View.NO_ID
+        }
+    }
+
+    private fun hasFloatingActionFocus(): Boolean {
+        return (btnSwitchFluidVersion?.visibility == View.VISIBLE && btnSwitchFluidVersion?.hasFocus() == true) ||
+            (layoutSkipIntro.visibility == View.VISIBLE && layoutSkipIntro.hasFocus()) ||
+            (layoutNextEpisode.visibility == View.VISIBLE && layoutNextEpisode.hasFocus())
+    }
+
+    private fun estimateCurrentStreamMbps(): Double {
+        val durMs = getCurrentEffectiveDurationMs()
+        if (currentEffectiveFileSize > 0L && durMs >= 30_000L) {
+            val bps = StorageAndRamHygiene.estimateStreamBitrateBps(currentEffectiveFileSize, durMs)
+            if (bps > 0L) return bps.toDouble() / 1_000_000.0
+        }
+        val extraMbps = intent.getDoubleExtra(EXTRA_ESTIMATED_BITRATE_MBPS, 0.0)
+        if (extraMbps.isFinite() && extraMbps > 0.0) return extraMbps
+        val currentMsgId = intent.getLongExtra(EXTRA_MSG_ID, 0L)
+        val matchedAltMbps = alternativeVersions.firstOrNull { alt ->
+            (alt.fileId > 0 && alt.fileId == currentFileId) ||
+                (alt.msgId != 0L && alt.msgId == currentMsgId)
+        }?.estimatedMbps ?: 0.0
+        if (matchedAltMbps > 0.0) return matchedAltMbps
+        if (currentEffectiveFileSize > 0L) {
+            return (currentEffectiveFileSize.toDouble() * 8.0) / (6600.0 * 1_000_000.0)
+        }
+        return 0.0
+    }
+
+    private fun syncAdaptiveLoadControlBitrate() {
+        val mbps = estimateCurrentStreamMbps()
+        val bps = if (mbps > 0.0) (mbps * 1_000_000.0).toLong() else 0L
+        adaptiveLoadControl?.updateEstimatedBitrate(bps)
+        localStreamServer?.setEstimatedBitrateHintBps(bps)
+    }
+
+    private fun pickBestFluidAlternativeForLocalOrCast(
+        maxMbps: Double = 15.0,
+        requireDeviceHwCompatible: Boolean = false
+    ): AlternativeStreamVersion? {
+        if (alternativeVersions.isEmpty()) return null
+        val caps = if (requireDeviceHwCompatible) {
+            StorageAndRamHygiene.inspectHardwareVideoCapabilities()
+        } else {
+            null
+        }
+        return selectBestFluidAlternative(
+            alternatives = alternativeVersions,
+            currentFileId = currentFileId,
+            currentMsgId = intent.getLongExtra(EXTRA_MSG_ID, 0L),
+            currentEstimatedMbps = estimateCurrentStreamMbps(),
+            maxTargetMbps = maxMbps,
+            durationMsHint = getCurrentEffectiveDurationMs(),
+            hwHevcSupported = caps?.hwHevc ?: true,
+            hwMain10Supported = caps?.hwHevcMain10 ?: true,
+            maxHwHeight = caps?.maxHwHeight ?: 2160
+        )
+    }
+
+    private fun formatFluidAlternativeSummary(alt: AlternativeStreamVersion): String {
+        val durSec = (getCurrentEffectiveDurationMs().takeIf { it >= 60_000L } ?: 6_600_000L) / 1000.0
+        val mbps = if (alt.estimatedMbps > 0.0) {
+            alt.estimatedMbps
+        } else if (alt.fileSize > 0L) {
+            (alt.fileSize.toDouble() * 8.0) / (durSec * 1_000_000.0)
+        } else {
+            0.0
+        }
+        val gbStr = if (alt.fileSize >= 1024L * 1024L * 1024L) {
+            String.format(java.util.Locale.US, "%.1f GB", alt.fileSize.toDouble() / (1024.0 * 1024.0 * 1024.0))
+        } else if (alt.fileSize > 0L) {
+            String.format(java.util.Locale.US, "%.0f MB", alt.fileSize.toDouble() / (1024.0 * 1024.0))
+        } else {
+            ""
+        }
+        val mbpsStr = if (mbps > 0.1) String.format(java.util.Locale.US, "~%.1f Mbps", mbps) else ""
+        return listOf(gbStr, mbpsStr).filter { it.isNotEmpty() }.joinToString(" · ").ifEmpty { alt.label }
+    }
+
+    private fun showFluidVersionSwitchButton(alt: AlternativeStreamVersion) {
+        if (isLiveTvMode || isInPipModeCompat() || isAnyCastActive()) return
+        val btn = btnSwitchFluidVersion ?: return
+        activeFluidSuggestion = alt
+        val summary = formatFluidAlternativeSummary(alt)
+        btn.text = "⚡ Cambiar a versión fluida ($summary)"
+        if (::btnForward.isInitialized) btnForward.nextFocusDownId = btn.id
+        if (::btnResize.isInitialized) btnResize.nextFocusUpId = btn.id
+        if (::btnReportError.isInitialized) {
+            btnReportError.nextFocusUpId = btn.id
+            btnReportError.nextFocusRightId = btn.id
+        }
+        if (btn.visibility != View.VISIBLE) {
+            btn.alpha = 0f
+            btn.visibility = View.VISIBLE
+            btn.animate().alpha(1f).setDuration(220).start()
+            if (isTvOrDpadActive() && !controlsVisible) {
+                btn.post { btn.requestFocus() }
+            }
+        }
+    }
+
+    private fun switchToAlternativeVersionAtCurrentPosition(
+        alt: AlternativeStreamVersion,
+        overridePosMs: Long? = null,
+        toastMessage: String? = null
+    ) {
+        val resumePosMs = (overridePosMs ?: getCurrentEffectivePositionMs()).coerceAtLeast(0L)
+        val resumeSecStr = (resumePosMs / 1000L).toString()
+        hideFluidVersionSwitchButton()
+        val summary = formatFluidAlternativeSummary(alt)
+        Toast.makeText(
+            this,
+            toastMessage ?: "⚡ Cambiando a versión fluida ($summary) en ${formatTime(resumePosMs)}...",
+            Toast.LENGTH_SHORT
+        ).show()
+
+        val nextIntent = Intent(intent).apply {
+            removeExtra(EXTRA_MULTIPART_JSON)
+            if (!alt.multipartJson.isNullOrBlank()) {
+                putExtra(EXTRA_MULTIPART_JSON, alt.multipartJson)
+            }
+            putExtra(EXTRA_FILE_ID, alt.fileId)
+            putExtra(EXTRA_MSG_ID, alt.msgId)
+            if (alt.chatId != 0L) {
+                putExtra(EXTRA_CHAT_ID, alt.chatId)
+            }
+            putExtra(EXTRA_FILE_SIZE, alt.fileSize)
+            putExtra(EXTRA_MIME_TYPE, alt.mimeType.ifBlank { "video/mp4" })
+            putExtra(EXTRA_PROGRESS, resumeSecStr)
+            if (alt.estimatedMbps > 0.0) {
+                putExtra(EXTRA_ESTIMATED_BITRATE_MBPS, alt.estimatedMbps)
+            } else {
+                removeExtra(EXTRA_ESTIMATED_BITRATE_MBPS)
+            }
+        }
+        switchStreamInPlace(nextIntent)
     }
 
     private fun applyTvIconFocusHighlight(vararg views: View?) {
@@ -924,8 +1520,14 @@ class PlayerActivity : AppCompatActivity() {
             }
             v.setOnFocusChangeListener { target, hasFocus ->
                 target.background = if (hasFocus) focusRing else origBg
-                target.scaleX = if (hasFocus) 1.14f else 1.0f
-                target.scaleY = if (hasFocus) 1.14f else 1.0f
+                target.animate().scaleX(if (hasFocus) 1.18f else 1.0f).scaleY(if (hasFocus) 1.18f else 1.0f).setDuration(150).start()
+                if (target is ImageButton) {
+                    if (hasFocus) {
+                        target.setColorFilter(Color.parseColor("#C4B5FD"))
+                    } else {
+                        target.clearColorFilter()
+                    }
+                }
                 scheduleHideControls()
             }
         }
@@ -980,18 +1582,11 @@ class PlayerActivity : AppCompatActivity() {
             }
         }
 
-        setupFocusAnimation(btnPlayPause)
-        setupFocusAnimation(btnRewind)
-        setupFocusAnimation(btnForward)
-        setupFocusAnimation(btnResize)
-        setupFocusAnimation(btnTracks)
-        setupFocusAnimation(btnXrayToggle)
-        setupFocusAnimation(btnCastBottom)
-        setupFocusAnimation(btnReportError)
-
+        // Focus highlight rings & hide-controls reset are configured once in applyTvIconFocusHighlight() / bindViews()
         seekBar.setOnFocusChangeListener { v, hasFocus ->
             if (hasFocus) {
                 v.animate().scaleX(1.05f).scaleY(1.05f).setDuration(150).start()
+                scheduleHideControls()
             } else {
                 v.animate().scaleX(1.0f).scaleY(1.0f).setDuration(150).start()
             }
@@ -1080,22 +1675,6 @@ class PlayerActivity : AppCompatActivity() {
         }
     }
 
-    private fun setupFocusAnimation(view: View) {
-        view.setOnFocusChangeListener { v, hasFocus ->
-            if (hasFocus) {
-                v.animate().scaleX(1.2f).scaleY(1.2f).setDuration(150).start()
-                if (v is ImageButton) {
-                    v.setColorFilter(android.graphics.Color.parseColor("#7c3aed"))
-                }
-            } else {
-                v.animate().scaleX(1.0f).scaleY(1.0f).setDuration(150).start()
-                if (v is ImageButton) {
-                    v.clearColorFilter()
-                }
-            }
-        }
-    }
-
     private fun releaseLocalExoPlayerAndTrimAllocator() {
         isReleasingOrRecoveringPlayer = true
         try {
@@ -1105,6 +1684,9 @@ class PlayerActivity : AppCompatActivity() {
             }
             activePlayerListener = null
             mutedPendingInitialLiveSeek = false
+            seekAfterFirstFrameMs = null
+            unmuteOnNextReadyAfterRecovery = false
+            blackVideoWatchdogHandler.removeCallbacksAndMessages(null)
             playerView.player = null
             p?.pause()
             p?.stop()
@@ -1120,39 +1702,47 @@ class PlayerActivity : AppCompatActivity() {
             playerAllocator?.trim()
         } catch (_: Exception) {}
         playerAllocator = null
+        adaptiveLoadControl = null
     }
 
     private fun initExoPlayer() {
         if (player != null || playerAllocator != null) {
             releaseLocalExoPlayerAndTrimAllocator()
         }
-        val renderersFactory = CineflixRenderersFactory(this) {
-            getSharedPreferences("CineflixPrefs", Context.MODE_PRIVATE).getBoolean("force_software_audio", true)
-        }
+        val renderersFactory = CineflixRenderersFactory(
+            context = this,
+            isSoftwareAudioPreferred = {
+                getSharedPreferences("CineflixPrefs", Context.MODE_PRIVATE).getBoolean("force_software_audio", true)
+            },
+            isSoftwareVideoPreferred = { forceSoftwareVideoForCurrentItem }
+        )
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
             .setEnableDecoderFallback(true)
             .setMediaCodecSelector(androidx.media3.exoplayer.mediacodec.MediaCodecSelector.DEFAULT)
 
-        val ramBudget = StorageAndRamHygiene.resolvePlayerRamBudget(this)
+        val initEstBps = (estimateCurrentStreamMbps() * 1_000_000.0).toLong().coerceAtLeast(0L)
+        val ramBudget = StorageAndRamHygiene.resolvePlayerRamBudget(this, initEstBps)
         val allocator = DefaultAllocator(/* trimOnReset = */ true, C.DEFAULT_BUFFER_SEGMENT_SIZE)
         playerAllocator = allocator
 
-        val loadControl = androidx.media3.exoplayer.DefaultLoadControl.Builder()
-            .setAllocator(allocator)
-            .setBufferDurationsMs(
-                ramBudget.minBufferMs,
-                ramBudget.maxBufferMs,
-                ramBudget.bufferForPlaybackMs,
-                ramBudget.bufferForPlaybackAfterRebufferMs
-            )
-            .setTargetBufferBytes(ramBudget.exoTargetBufferBytes)
-            .setPrioritizeTimeOverSizeThresholds(ramBudget.prioritizeTimeOverSizeThresholds)
-            .build()
+        val loadControl = AdaptiveByteSafeLoadControl(
+            allocator = allocator,
+            minBufferMs = ramBudget.minBufferMs,
+            maxBufferMs = ramBudget.maxBufferMs,
+            initialBufferForPlaybackMs = ramBudget.bufferForPlaybackMs,
+            initialBufferForPlaybackAfterRebufferMs = ramBudget.bufferForPlaybackAfterRebufferMs,
+            targetBufferBytes = ramBudget.exoTargetBufferBytes,
+            prioritizeTimeOverSizeThresholds = ramBudget.prioritizeTimeOverSizeThresholds
+        )
+        adaptiveLoadControl = loadControl
 
         val p = ExoPlayer.Builder(this)
             .setRenderersFactory(renderersFactory)
             .setLoadControl(loadControl)
             .build()
+
+        // Snap seeks to clean IDR sync keyframes (prevents MediaCodec black video with audio on MKV mid-stream seeks)
+        p.setSeekParameters(resolvePreferredSeekParameters(isLiveTvMode))
 
         // Siempre empezar con los subtítulos desactivados tanto en reproducción local como emitiendo
         if (userSubtitleMode != MatroskaEbmlTrackPatcher.SubtitlePatchMode.SELECT_SINGLE) {
@@ -1170,7 +1760,41 @@ class PlayerActivity : AppCompatActivity() {
         val listener = object : Player.Listener {
             override fun onRenderedFirstFrame() {
                 hasRenderedLiveVideoFrame = true
-                if (mutedPendingInitialLiveSeek && pendingResumePositionMs == null) {
+                blackVideoWatchdogHandler.removeCallbacks(blackVideoWatchdogRunnable)
+                blackVideoWatchdogHandler.removeCallbacks(firstFrameRecoveryFallbackRunnable)
+                val deferredSeek = seekAfterFirstFrameMs
+                if (deferredSeek != null) {
+                    seekAfterFirstFrameMs = null
+                    val pNow = player
+                    if (pNow != null && !isFinishing && !isDestroyed && !isAnyCastActive()) {
+                        val freshTargetMs = computeFreshBlackVideoRecoveryTargetMs(deferredSeek)
+                        if (freshTargetMs == null) {
+                            mutedPendingInitialLiveSeek = false
+                            unmuteOnNextReadyAfterRecovery = false
+                            pNow.volume = 1f
+                            if (isLiveTvMode && !nextEpisodeTriggered) {
+                                nextEpisodeTriggered = true
+                                triggerLiveTvNextProgram()
+                            }
+                            return
+                        }
+                        if (freshTargetMs > 3_000L && pNow.isCurrentMediaItemSeekable) {
+                            Log.i(TAG, "🎬 First frame decoded at keyframe 0; seeking to ${freshTargetMs}ms with PREVIOUS_SYNC")
+                            com.cineflix.android.util.ErrorLogCollector.log("Player", "Black-video recovery: first frame OK, seeking to ${freshTargetMs}ms")
+                            pNow.setSeekParameters(SeekParameters.PREVIOUS_SYNC)
+                            unmuteOnNextReadyAfterRecovery = true
+                            pNow.seekTo(freshTargetMs)
+                            blackVideoWatchdogHandler.removeCallbacks(postRecoveryUnmuteRunnable)
+                            blackVideoWatchdogHandler.postDelayed(postRecoveryUnmuteRunnable, POST_RECOVERY_UNMUTE_FALLBACK_MS)
+                            return
+                        }
+                    }
+                    mutedPendingInitialLiveSeek = false
+                    unmuteOnNextReadyAfterRecovery = false
+                    player?.volume = 1f
+                    return
+                }
+                if (mutedPendingInitialLiveSeek && pendingResumePositionMs == null && !unmuteOnNextReadyAfterRecovery) {
                     mutedPendingInitialLiveSeek = false
                     player?.volume = 1f
                 }
@@ -1187,21 +1811,82 @@ class PlayerActivity : AppCompatActivity() {
                 }
                 Log.i("StreamPlayback", "state=$stateStr positionMs=${player?.currentPosition} bufferMs=${player?.totalBufferedDuration}")
                 com.cineflix.android.util.ErrorLogCollector.log("Player", "state=$stateStr pos=${player?.currentPosition}ms buf=${player?.totalBufferedDuration}ms")
+                if (playbackState != Player.STATE_READY) {
+                    blackVideoWatchdogHandler.removeCallbacks(blackVideoWatchdogRunnable)
+                }
                 if (playbackState == Player.STATE_BUFFERING) {
                     if (!isInPipModeCompat()) {
                         loadingSpinner.visibility = View.VISIBLE
+                    }
+                    val nowMs = System.currentTimeMillis()
+                    if (!isLiveTvMode &&
+                        hasCompletedInitialReady &&
+                        hasCompletedReadySinceLastSeek &&
+                        !isSeeking &&
+                        pendingSeekTargetMs == null &&
+                        pendingResumePositionMs == null &&
+                        (nowMs - lastRebufferCountedAtMs) >= 1_000L
+                    ) {
+                        if (lastReadyEnteredAtMs > 0L && (nowMs - lastReadyEnteredAtMs) >= 90_000L) {
+                            consecutiveNetworkRebufferCount = 0
+                        }
+                        consecutiveNetworkRebufferCount++
+                        lastRebufferCountedAtMs = nowMs
+                        val requiredMbps = estimateCurrentStreamMbps()
+                        val measuredMbps = TelegramEngine.getInstance(this@PlayerActivity).getLastMeasuredMbps()
+                        Log.i(
+                            TAG,
+                            "📊 Network rebuffer #$consecutiveNetworkRebufferCount detected (measuredMbps=${String.format(java.util.Locale.US, "%.2f", measuredMbps)}, requiredMbps=${String.format(java.util.Locale.US, "%.2f", requiredMbps)})"
+                        )
+                        if (shouldSuggestFluidSwitchOnRebuffer(consecutiveNetworkRebufferCount, requiredMbps, measuredMbps)) {
+                            val maxFluidCap = if (measuredMbps > 0.0) {
+                                maxOf(12.0, measuredMbps * 0.85).coerceAtMost(18.0)
+                            } else {
+                                15.0
+                            }
+                            val candidate = pickBestFluidAlternativeForLocalOrCast(
+                                maxMbps = maxFluidCap,
+                                requireDeviceHwCompatible = true
+                            ) ?: pickBestFluidAlternativeForLocalOrCast(
+                                maxMbps = 18.0,
+                                requireDeviceHwCompatible = true
+                            )
+                            if (candidate != null) {
+                                showFluidVersionSwitchButton(candidate)
+                            }
+                        }
                     }
                     notifyXrayPlaybackState()
                 } else {
                     loadingSpinner.visibility = View.GONE
                     if (playbackState == Player.STATE_READY) {
                         ioErrorRetryCount = 0
+                        hasCompletedInitialReady = true
+                        lastReadyEnteredAtMs = System.currentTimeMillis()
                         val dur = player?.duration ?: 0L
                         if (dur > 0L && dur != C.TIME_UNSET) {
                             lastKnownLocalDurationMs = dur
                             CastSessionCoordinator.updateKnownDurationMs(dur)
+                            syncAdaptiveLoadControlBitrate()
                         }
                         tryApplyPendingResumeSeek()
+                        if (unmuteOnNextReadyAfterRecovery && pendingResumePositionMs == null) {
+                            unmuteOnNextReadyAfterRecovery = false
+                            blackVideoWatchdogHandler.removeCallbacks(postRecoveryUnmuteRunnable)
+                            if (mutedPendingInitialLiveSeek) {
+                                mutedPendingInitialLiveSeek = false
+                                player?.volume = 1f
+                            }
+                        }
+                        if (pendingResumePositionMs == null) {
+                            hasCompletedReadySinceLastSeek = true
+                        }
+                        if (!hasRenderedLiveVideoFrame && !isAnyCastActive() &&
+                            blackVideoRecoveryAttempts < 1 && seekAfterFirstFrameMs == null
+                        ) {
+                            blackVideoWatchdogHandler.removeCallbacks(blackVideoWatchdogRunnable)
+                            blackVideoWatchdogHandler.postDelayed(blackVideoWatchdogRunnable, BLACK_VIDEO_WATCHDOG_MS)
+                        }
                         if (isLivePauseLocked() && !isActivityPausedForLifecycle && !isAnyCastActive() &&
                             player?.playWhenReady == false && !isFinishing && !isDestroyed
                         ) {
@@ -1282,6 +1967,7 @@ class PlayerActivity : AppCompatActivity() {
                 if (dur > 0L && dur != C.TIME_UNSET) {
                     lastKnownLocalDurationMs = dur
                     CastSessionCoordinator.updateKnownDurationMs(dur)
+                    syncAdaptiveLoadControlBitrate()
                 }
                 tryApplyPendingResumeSeek()
             }
@@ -1314,8 +2000,9 @@ class PlayerActivity : AppCompatActivity() {
                     Toast.makeText(this@PlayerActivity, "Reconectando con el servidor ($ioErrorRetryCount/3)...", Toast.LENGTH_SHORT).show()
                     loadingSpinner.visibility = View.VISIBLE
 
-                    Handler(Looper.getMainLooper()).postDelayed({
-                        if (!isFinishing && !isDestroyed && !isAnyCastActive()) {
+                    errorRetryHandler.removeCallbacksAndMessages(null)
+                    errorRetryHandler.postDelayed({
+                        if (!isFinishing && !isDestroyed && !isCleanedUp && !isAnyCastActive()) {
                             if (currentPos > 0) {
                                 try {
                                     player?.seekTo(currentPos)
@@ -1331,8 +2018,64 @@ class PlayerActivity : AppCompatActivity() {
                     return
                 }
 
-                // Auto-recovery for audio/video decoder, parser, or mid-stream seek errors
-                if (!isIoError && decoderErrorRetryCount < 2) {
+                // Do NOT flip force_software_audio on MediaCodecVideoDecoderException / NO_EXCEEDS_CAPABILITIES.
+                // Prefer switching to a hardware-compatible copy if one exists; otherwise automatically
+                // fall back to CineflixSafeFfmpegVideoRenderer (software 10-bit H.264/HEVC decoding)!
+                val isVideoCapsExceeded = isVideoDecoderCapabilitiesFailure(error)
+                if (isVideoCapsExceeded) {
+                    Log.w(TAG, "⚠️ Video hardware capabilities exceeded (${error.errorCodeName})")
+                    val currentPos = (pendingResumePositionMs ?: player?.currentPosition ?: lastKnownLocalPositionMs).coerceAtLeast(0L)
+                    if (!isLiveTvMode && !fluidSwitchAutoTriggeredOnError) {
+                        val compatibleAlt = pickBestFluidAlternativeForLocalOrCast(
+                            maxMbps = 22.0,
+                            requireDeviceHwCompatible = true
+                        ) ?: pickBestFluidAlternativeForLocalOrCast(
+                            maxMbps = 22.0,
+                            requireDeviceHwCompatible = false
+                        )
+                        if (compatibleAlt != null) {
+                            fluidSwitchAutoTriggeredOnError = true
+                            switchToAlternativeVersionAtCurrentPosition(
+                                alt = compatibleAlt,
+                                overridePosMs = currentPos,
+                                toastMessage = "⚡ Formato superior al chip de este dispositivo · Cambiando a versión compatible..."
+                            )
+                            return
+                        }
+                    }
+                    if (!forceSoftwareVideoForCurrentItem &&
+                        io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegLibrary.isAvailable()
+                    ) {
+                        forceSoftwareVideoForCurrentItem = true
+                        Log.i(TAG, "⚡ Falling back to FFmpeg software video decoder (10-bit / unsupported HW profile) at ${currentPos}ms")
+                        Toast.makeText(
+                            this@PlayerActivity,
+                            "⚡ Activando decodificador de vídeo por software (10-bit)...",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        loadingSpinner.visibility = View.VISIBLE
+                        errorRetryHandler.removeCallbacksAndMessages(null)
+                        errorRetryHandler.postDelayed({
+                            if (!isFinishing && !isDestroyed && !isCleanedUp && !isAnyCastActive()) {
+                                try {
+                                    releaseLocalExoPlayerAndTrimAllocator()
+                                    initExoPlayer()
+                                    playerView.player = player
+                                    val port = localStreamServer?.listeningPort ?: 8080
+                                    val url = currentPlayUrl ?: "http://127.0.0.1:$port/stream"
+                                    pendingResumePositionMs = currentPos
+                                    playUrl(url, currentPos)
+                                } catch (re: Exception) {
+                                    Log.e(TAG, "Software video fallback recovery failed: ${re.message}", re)
+                                }
+                            }
+                        }, 300L)
+                        return
+                    }
+                }
+
+                // Auto-recovery for audio decoder, parser, or mid-stream seek errors (NEVER when isVideoCapsExceeded)
+                if (!isIoError && !isVideoCapsExceeded && decoderErrorRetryCount < 2) {
                     decoderErrorRetryCount++
                     val currentPos = (pendingResumePositionMs ?: player?.currentPosition ?: lastKnownLocalPositionMs).coerceAtLeast(0L)
                     val prefs = getSharedPreferences("CineflixPrefs", Context.MODE_PRIVATE)
@@ -1344,13 +2087,14 @@ class PlayerActivity : AppCompatActivity() {
                     Log.w(TAG, "Decoder/parser error (${error.errorCodeName}, retry $decoderErrorRetryCount/2, swAudio=$nextSwPref). Recovering at ${currentPos}ms...")
                     prefs.edit().putBoolean("force_software_audio", nextSwPref).apply()
                     loadingSpinner.visibility = View.VISIBLE
-                    Handler(Looper.getMainLooper()).postDelayed({
-                        if (!isFinishing && !isDestroyed && !isAnyCastActive()) {
+                    errorRetryHandler.removeCallbacksAndMessages(null)
+                    errorRetryHandler.postDelayed({
+                        if (!isFinishing && !isDestroyed && !isCleanedUp && !isAnyCastActive()) {
                             try {
                                 releaseLocalExoPlayerAndTrimAllocator()
                                 initExoPlayer()
                                 playerView.player = player
-                                val port = localStreamServer?.listeningPort ?: proxyServer?.listeningPort ?: 8080
+                                val port = localStreamServer?.listeningPort ?: 8080
                                 val url = currentPlayUrl ?: "http://127.0.0.1:$port/stream"
                                 pendingResumePositionMs = currentPos
                                 // On retry 2, prepare from byte 0 so codecs initialize on keyframe 0 before seeking
@@ -1358,6 +2102,8 @@ class PlayerActivity : AppCompatActivity() {
                                 if (prepStartMs == 0L && currentPos > 0L) {
                                     mutedPendingInitialLiveSeek = true
                                     player?.volume = 0f
+                                    blackVideoWatchdogHandler.removeCallbacks(postRecoveryUnmuteRunnable)
+                                    blackVideoWatchdogHandler.postDelayed(postRecoveryUnmuteRunnable, 5_000L)
                                 }
                                 playUrl(url, prepStartMs)
                             } catch (re: Exception) {
@@ -1464,6 +2210,8 @@ class PlayerActivity : AppCompatActivity() {
         }
         if (p.isCurrentMediaItemSeekable) {
             pendingResumePositionMs = null
+            hasCompletedReadySinceLastSeek = false
+            lastUserSeekOrStartAtMs = System.currentTimeMillis()
             Log.i(TAG, "▶ Seeking local player to resume position ${clampedResumePos}ms (current=${current}ms)")
             com.cineflix.android.util.ErrorLogCollector.log("Player", "Resume seek to ${clampedResumePos}ms (current=${current}ms)")
             p.seekTo(clampedResumePos)
@@ -1476,49 +2224,122 @@ class PlayerActivity : AppCompatActivity() {
         }
     }
 
+    private fun computeFreshBlackVideoRecoveryTargetMs(fallbackTargetMs: Long): Long? {
+        val knownDur = when {
+            (player?.duration ?: 0L) > 60_000L && player?.duration != C.TIME_UNSET -> player?.duration ?: 0L
+            lastKnownLocalDurationMs > 60_000L -> lastKnownLocalDurationMs
+            else -> 0L
+        }
+        var targetMs = fallbackTargetMs.coerceAtLeast(0L)
+        if (isLiveTvMode && liveTvTunedAtEpochMs > 0L) {
+            val elapsedSec = ((System.currentTimeMillis() - liveTvTunedAtEpochMs).coerceAtLeast(0L)) / 1000L
+            targetMs = ((liveTvBaseOffsetSec + elapsedSec) * 1000L).coerceAtLeast(0L)
+            if (knownDur >= 300_000L) {
+                val effEndMs = liveTvSqueezeController?.resolveEffectiveBroadcastEndMs(knownDur) ?: knownDur
+                if (targetMs >= effEndMs - 3_000L) {
+                    return null
+                }
+                targetMs = targetMs.coerceAtMost((effEndMs - 5_000L).coerceAtLeast(0L))
+            }
+        } else if (knownDur > 10_000L && targetMs >= knownDur - 3_000L) {
+            targetMs = (knownDur - 5_000L).coerceAtLeast(0L)
+        }
+        return targetMs
+    }
+
+    private fun checkAndRecoverBlackVideoIfNeeded() {
+        val p = player ?: return
+        val hasSelectedVideo = p.currentTracks.groups.any { it.type == C.TRACK_TYPE_VIDEO && it.isSelected }
+        val shouldRecover = shouldTriggerBlackVideoRecovery(
+            hasRenderedFirstFrame = hasRenderedLiveVideoFrame,
+            isAnyCastActive = isAnyCastActive(),
+            isFinishingOrDestroyed = isFinishing || isDestroyed || isCleanedUp,
+            isReleasingOrRecovering = isReleasingOrRecoveringPlayer,
+            isActivityPaused = isActivityPausedForLifecycle,
+            playbackState = p.playbackState,
+            playWhenReady = p.playWhenReady,
+            hasSelectedVideoTrack = hasSelectedVideo,
+            startedWithNonZeroOffset = lastPlayUrlStartOffsetMs > 0L,
+            currentPositionMs = p.currentPosition.coerceAtLeast(0L),
+            recoveryAttempts = blackVideoRecoveryAttempts
+        )
+        if (!shouldRecover) return
+
+        val url = currentPlayUrl ?: return
+        blackVideoRecoveryAttempts++
+        val rawPosMs = (pendingResumePositionMs ?: p.currentPosition.takeIf { it > 0L } ?: lastPlayUrlStartOffsetMs).coerceAtLeast(0L)
+        val targetMs = computeFreshBlackVideoRecoveryTargetMs(rawPosMs)
+        if (targetMs == null) {
+            if (isLiveTvMode && !nextEpisodeTriggered) {
+                nextEpisodeTriggered = true
+                Log.i(TAG, "⏭ Black-video watchdog: Live TV slot already reached end; advancing next slot")
+                triggerLiveTvNextProgram()
+            }
+            return
+        }
+
+        Log.w(TAG, "🖤 Black-video watchdog: STATE_READY with 0 video frames after ${BLACK_VIDEO_WATCHDOG_MS}ms at pos=${targetMs}ms — reinitializing from keyframe 0")
+        com.cineflix.android.util.ErrorLogCollector.log("Player", "Black-video watchdog triggered at ${targetMs}ms (liveTv=$isLiveTvMode); reinit from keyframe 0")
+        try {
+            releaseLocalExoPlayerAndTrimAllocator()
+            initExoPlayer()
+            hasRenderedLiveVideoFrame = false
+            pendingResumePositionMs = null
+            seekAfterFirstFrameMs = targetMs.takeIf { it > 3_000L }
+            mutedPendingInitialLiveSeek = (seekAfterFirstFrameMs != null)
+            unmuteOnNextReadyAfterRecovery = false
+            if (mutedPendingInitialLiveSeek) {
+                player?.volume = 0f
+            }
+            playUrl(url, 0L)
+            blackVideoWatchdogHandler.removeCallbacks(firstFrameRecoveryFallbackRunnable)
+            blackVideoWatchdogHandler.postDelayed(firstFrameRecoveryFallbackRunnable, FIRST_FRAME_RECOVERY_FALLBACK_MS)
+        } catch (e: Exception) {
+            Log.e(TAG, "Black-video recovery failed: ${e.message}", e)
+            seekAfterFirstFrameMs = null
+            mutedPendingInitialLiveSeek = false
+            unmuteOnNextReadyAfterRecovery = false
+            player?.volume = 1f
+        }
+    }
+
     private fun playUrl(url: String, startPositionMs: Long = pendingResumePositionMs ?: 0L) {
         currentPlayUrl = url
+        hasCompletedReadySinceLastSeek = false
+        lastUserSeekOrStartAtMs = System.currentTimeMillis()
+        blackVideoWatchdogHandler.removeCallbacks(blackVideoWatchdogRunnable)
         loadingSpinner.visibility = View.VISIBLE
         var safeStartMs = startPositionMs.coerceAtLeast(0L)
         val knownDur = lastKnownLocalDurationMs
         if (knownDur > 10_000L && safeStartMs >= knownDur - 3_000L) {
             safeStartMs = (knownDur - 5_000L).coerceAtLeast(0L)
         }
+        if (seekAfterFirstFrameMs == null) {
+            lastPlayUrlStartOffsetMs = safeStartMs
+        }
+        player?.setSeekParameters(resolvePreferredSeekParameters(isLiveTvMode))
 
         val deferSeekUntilDurationKnown = isLiveTvMode && safeStartMs > 0L && knownDur <= 0L
         if (deferSeekUntilDurationKnown) {
             pendingResumePositionMs = safeStartMs
             mutedPendingInitialLiveSeek = true
             player?.volume = 0f
+            blackVideoWatchdogHandler.removeCallbacks(postRecoveryUnmuteRunnable)
+            blackVideoWatchdogHandler.postDelayed(postRecoveryUnmuteRunnable, 5_000L)
         } else if (safeStartMs > 0L) {
             pendingResumePositionMs = safeStartMs
         } else if (!mutedPendingInitialLiveSeek) {
             pendingResumePositionMs = null
         }
 
-        val engine = TelegramEngine.getInstance(this)
         val mediaItem = androidx.media3.common.MediaItem.fromUri(android.net.Uri.parse(url))
 
-        val mediaSource = if (url.startsWith("tdlib://")) {
-            val intentPlaybackId = intent.getStringExtra("EXTRA_PLAYBACK_ID")
-            val currentPlaybackId = com.cineflix.android.GramJSStreamManager.currentPlaybackId
-            val playbackId = intentPlaybackId ?: currentPlaybackId
-
-            val dataSourceFactory: androidx.media3.datasource.DataSource.Factory = if (playbackId.isNotEmpty()) {
-                GramJSDataSourceFactory(playbackId, 0)
-            } else {
-                TdlibDataSourceFactory(engine, multipartParts)
-            }
-            androidx.media3.exoplayer.source.DefaultMediaSourceFactory(dataSourceFactory)
-                .createMediaSource(mediaItem)
-        } else {
-            val httpDataSourceFactory = androidx.media3.datasource.DefaultHttpDataSource.Factory()
-                .setConnectTimeoutMs(15000)
-                .setReadTimeoutMs(25000)
-                .setAllowCrossProtocolRedirects(true)
-            androidx.media3.exoplayer.source.DefaultMediaSourceFactory(httpDataSourceFactory)
-                .createMediaSource(mediaItem)
-        }
+        val httpDataSourceFactory = androidx.media3.datasource.DefaultHttpDataSource.Factory()
+            .setConnectTimeoutMs(15000)
+            .setReadTimeoutMs(25000)
+            .setAllowCrossProtocolRedirects(true)
+        val mediaSource = androidx.media3.exoplayer.source.DefaultMediaSourceFactory(httpDataSourceFactory)
+            .createMediaSource(mediaItem)
 
         if (safeStartMs > 0L && !deferSeekUntilDurationKnown) {
             Log.i(TAG, "▶ Preparing local ExoPlayer directly at startPositionMs=${safeStartMs}ms")
@@ -1910,7 +2731,9 @@ class PlayerActivity : AppCompatActivity() {
             snapshotExoTracksCatalog(p.currentTracks)
         }
 
+        activeTrackDialog?.takeIf { it.isShowing }?.dismiss()
         val dialog = android.app.Dialog(this, R.style.Theme_Cineflix_TVDialog)
+        activeTrackDialog = dialog
         val dialogView = layoutInflater.inflate(R.layout.dialog_track_selector, null)
         dialog.setContentView(dialogView)
 
@@ -1957,7 +2780,7 @@ class PlayerActivity : AppCompatActivity() {
                 initExoPlayer()
                 playerView.player = player
 
-                val port = localStreamServer?.listeningPort ?: proxyServer?.listeningPort ?: 8080
+                val port = localStreamServer?.listeningPort ?: 8080
                 val url = currentPlayUrl ?: "http://127.0.0.1:$port/stream"
                 pendingResumePositionMs = currentPos
                 playUrl(url, currentPos)
@@ -2142,9 +2965,14 @@ class PlayerActivity : AppCompatActivity() {
         btnClose.setOnClickListener { dialog.dismiss() }
 
         dialog.setOnDismissListener {
-            showControls()
-            btnTracks.post { btnTracks.requestFocus() }
-            scheduleHideControls()
+            if (activeTrackDialog === dialog) {
+                activeTrackDialog = null
+            }
+            if (!isFinishing && !isDestroyed && !isCleanedUp) {
+                showControls()
+                btnTracks.post { btnTracks.requestFocus() }
+                scheduleHideControls()
+            }
         }
 
         dialog.setOnShowListener {
@@ -2212,6 +3040,8 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun performEffectiveSeek(targetMs: Long) {
         val safeTarget = targetMs.coerceAtLeast(0L)
+        hasCompletedReadySinceLastSeek = false
+        lastUserSeekOrStartAtMs = System.currentTimeMillis()
         lastCastPositionMs = safeTarget
         when {
             isDlnaCasting -> {
@@ -2338,6 +3168,7 @@ class PlayerActivity : AppCompatActivity() {
         liveTvTopBar?.visibility = View.GONE
         layoutSkipIntro.visibility = View.GONE
         layoutNextEpisode.visibility = View.GONE
+        hideFluidVersionSwitchButton()
         controlsVisible = false
         xrayController?.onControlsVisibilityChanged(false)
     }
@@ -2453,20 +3284,27 @@ class PlayerActivity : AppCompatActivity() {
                     val creditsStartSeconds = creditsStartStr.toIntOrNull()
                     val introDbCreditsMs = (intent.getStringExtra(EXTRA_INTRODB_CREDITS_MS) ?: "").toLongOrNull()
 
+                    fun isValidCreditsMs(candMs: Long, durMs: Long): Boolean {
+                        return durMs >= 120_000L &&
+                            candMs > 0L &&
+                            candMs >= (durMs * 0.85).toLong() &&
+                            (durMs - candMs) in 5_000L..180_000L
+                    }
+
+                    val manualMs = creditsStartSeconds?.takeIf { it > 0 }?.let { it * 1000L }
+                    val introMs = introDbCreditsMs?.takeIf { it > 0L }
+                    val validCreditsMs = manualMs?.takeIf { isValidCreditsMs(it, duration) }
+                        ?: introMs?.takeIf { isValidCreditsMs(it, duration) }
+
                     val shouldShow: Boolean
                     val secondsLeft: Int
 
-                    if (creditsStartSeconds != null && creditsStartSeconds > 0) {
-                        val creditsStartMs = creditsStartSeconds * 1000L
-                        shouldShow = time >= creditsStartMs
-                        secondsLeft = if (time < duration) ((duration - time) / 1000).toInt() else 0
-                    } else if (introDbCreditsMs != null && introDbCreditsMs > 0) {
-                        shouldShow = time >= introDbCreditsMs
+                    if (validCreditsMs != null) {
+                        shouldShow = time >= validCreditsMs
                         secondsLeft = if (time < duration) ((duration - time) / 1000).toInt() else 0
                     } else {
-                        val timeLeft = duration - time
-                        shouldShow = timeLeft in 1000..30000
-                        secondsLeft = (timeLeft / 1000).toInt()
+                        shouldShow = false
+                        secondsLeft = 0
                     }
 
                     if (shouldShow) {
@@ -2606,6 +3444,7 @@ class PlayerActivity : AppCompatActivity() {
         streamStartupJob?.cancel()
         streamStartupJob = null
         seekDebounceHandler.removeCallbacksAndMessages(null)
+        blackVideoWatchdogHandler.removeCallbacksAndMessages(null)
         pendingSeekTargetMs = null
         xrayController?.hideAllImmediate()
 
@@ -3623,7 +4462,7 @@ class PlayerActivity : AppCompatActivity() {
         }
 
         if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER) {
-            if (liveTvSqueezeController?.hasSqueezeFocus() == true) {
+            if (liveTvSqueezeController?.hasSqueezeFocus() == true || hasFloatingActionFocus()) {
                 return super.onKeyDown(keyCode, event)
             }
             if (!controlsVisible && liveTvSqueezeController?.isSqueezeVisible() == true) {
@@ -3650,6 +4489,13 @@ class PlayerActivity : AppCompatActivity() {
                 ) {
                     return true
                 }
+            }
+            if (!controlsVisible && keyCode == KeyEvent.KEYCODE_DPAD_DOWN &&
+                btnSwitchFluidVersion?.visibility == View.VISIBLE &&
+                btnSwitchFluidVersion?.hasFocus() != true
+            ) {
+                btnSwitchFluidVersion?.requestFocus()
+                return true
             }
             if (!controlsVisible) {
                 showControls()
@@ -3793,6 +4639,7 @@ class PlayerActivity : AppCompatActivity() {
                 localStreamServer = null
                 castEndedAndSynced = true
                 releaseCastLocks()
+                if (isFinishing || isDestroyed) return
                 updateCastUiIndicators()
 
                 val contentId = intent.getStringExtra(EXTRA_CONTENT_ID) ?: ""
@@ -3807,14 +4654,20 @@ class PlayerActivity : AppCompatActivity() {
             override fun onDlnaError(device: DlnaDevice, message: String) {
                 if (isFinishing || isDestroyed) return
                 loadingSpinner.visibility = View.GONE
-                Toast.makeText(this@PlayerActivity, message, Toast.LENGTH_LONG).show()
                 val resumeAt = lastCastPositionMs
                 isDlnaCasting = false
                 activeCastDeviceId = null
                 activeCastTvName = ""
                 releaseCastLocks()
                 updateCastUiIndicators()
-                resumeLocalPlayerAfterCast(resumeAt)
+                if (lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) {
+                    Toast.makeText(this@PlayerActivity, message, Toast.LENGTH_LONG).show()
+                    resumeLocalPlayerAfterCast(resumeAt)
+                } else {
+                    savedPosition = resumeAt.coerceAtLeast(0L)
+                    TelegramEngine.getInstance(applicationContext).onAppBackgrounded()
+                    releaseHeavyResourcesWhileBackgrounded()
+                }
             }
 
             override fun onDlnaTrackReloadFailed(device: DlnaDevice) {
@@ -3916,7 +4769,14 @@ class PlayerActivity : AppCompatActivity() {
                     activeCastDeviceId = null
                     releaseCastLocks()
                     updateCastUiIndicators()
-                    resumeLocalPlayerAfterCast(maxOf(resumeAt, lastCastPositionMs))
+                    val pos = maxOf(resumeAt, lastCastPositionMs)
+                    if (lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) {
+                        resumeLocalPlayerAfterCast(pos)
+                    } else {
+                        savedPosition = pos.coerceAtLeast(0L)
+                        TelegramEngine.getInstance(applicationContext).onAppBackgrounded()
+                        releaseHeavyResourcesWhileBackgrounded()
+                    }
                 }
             }
 
@@ -4000,8 +4860,14 @@ class PlayerActivity : AppCompatActivity() {
                     releaseCastLocks()
                     updateCastUiIndicators()
                     if (!suppressLocalResumeOnCastEnd && !isFinishing && !isDestroyed && !isCleanedUp) {
-                        resumeLocalPlayerAfterCast(resumePos)
-                        Toast.makeText(this@PlayerActivity, "Reproducción local reanudada", Toast.LENGTH_SHORT).show()
+                        if (lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) {
+                            resumeLocalPlayerAfterCast(resumePos)
+                            Toast.makeText(this@PlayerActivity, "Reproducción local reanudada", Toast.LENGTH_SHORT).show()
+                        } else {
+                            savedPosition = resumePos.coerceAtLeast(0L)
+                            TelegramEngine.getInstance(applicationContext).onAppBackgrounded()
+                            releaseHeavyResourcesWhileBackgrounded()
+                        }
                     }
                 }
                 suppressLocalResumeOnCastEnd = false
@@ -4025,11 +4891,21 @@ class PlayerActivity : AppCompatActivity() {
         }
 
         requestNotificationPermissionIfNeeded()
+        hideFluidVersionSwitchButton()
         isGoogleCasting = true
         lastCastPositionMs = startPosMs.coerceAtLeast(0L)
         activeCastTvName = session.castDevice?.friendlyName?.ifBlank { null } ?: activeCastTvName.ifBlank { "Chromecast / Android TV" }
         acquireCastLocks()
         parkLocalPlayerForCasting(lastCastPositionMs)
+
+        // When starting Google Cast / Chromecast on a heavy stream (> 15 Mbps), automatically switch
+        // LocalStreamServer to the compatible light copy (<= 12–15 Mbps) if an alternative exists!
+        val currentEstMbps = estimateCurrentStreamMbps()
+        val castLightAlt = if (!isLiveTvMode && currentEstMbps > 15.0) {
+            pickBestFluidAlternativeForLocalOrCast(maxMbps = 15.0, requireDeviceHwCompatible = false)
+        } else {
+            null
+        }
 
         if (lss != null) {
             if (!CastSessionCoordinator.isGoogleCasting || CastSessionCoordinator.activeStreamServer !== lss) {
@@ -4063,40 +4939,156 @@ class PlayerActivity : AppCompatActivity() {
         }
         val resumeAtMs = lastCastPositionMs
         val loadGen = googleCastLoadGeneration.incrementAndGet()
-
-        Thread {
-            if (lss != null) {
+        googleCastLoadJob?.cancel()
+        googleCastLoadJob = scope.launch {
+            var activeLss = lss
+            if (castLightAlt != null && activeLss != null && isActive && loadGen == googleCastLoadGeneration.get()) {
                 try {
-                    lss.getOrParseMatroskaHeaderInfo()
+                    val engine = TelegramEngine.getInstance(this@PlayerActivity)
+                    val altChatId = if (castLightAlt.chatId != 0L) castLightAlt.chatId else intent.getLongExtra(EXTRA_CHAT_ID, 0L)
+                    var resolvedAltParts: List<FilePart>? = null
+                    var resolvedAltStored7z = false
+                    if (!castLightAlt.multipartJson.isNullOrBlank()) {
+                        val arr = org.json.JSONArray(castLightAlt.multipartJson)
+                        val parsed = mutableListOf<FilePart>()
+                        for (i in 0 until arr.length()) {
+                            val o = arr.getJSONObject(i)
+                            if (i == 0) resolvedAltStored7z = o.optString("archive", "") == "7z-copy"
+                            parsed.add(FilePart(o.optInt("fileId", 0), o.getLong("size"), o.optLong("msgId", 0L)))
+                        }
+                        resolvedAltParts = engine.ensureValidMultipartParts(parsed, altChatId)
+                    }
+                    val (resolvedAltFid, resolvedAltSize) = if (!resolvedAltParts.isNullOrEmpty()) {
+                        Pair(resolvedAltParts[0].fileId, resolvedAltParts.sumOf { it.size })
+                    } else {
+                        val ver = engine.ensureValidFileId(castLightAlt.fileId, altChatId, castLightAlt.msgId, castLightAlt.fileSize)
+                        val fid = ver?.first ?: castLightAlt.fileId
+                        val sz = ver?.second?.takeIf { it > 0L } ?: castLightAlt.fileSize
+                        Pair(fid, sz)
+                    }
+                    if (resolvedAltFid > 0 && resolvedAltSize > 0L && isActive && loadGen == googleCastLoadGeneration.get()) {
+                        val oldFid = currentFileId
+                        val oldParts = multipartParts
+                        val newLocalUrl = activeLss.start(
+                            fileId = resolvedAltFid,
+                            totalSize = resolvedAltSize,
+                            mimeType = castLightAlt.mimeType.ifBlank { "video/mp4" },
+                            multipartParts = resolvedAltParts,
+                            storedSevenZip = resolvedAltStored7z
+                        )
+                        if (castLightAlt.estimatedMbps > 0.0) {
+                            activeLss.setEstimatedBitrateHintBps((castLightAlt.estimatedMbps * 1_000_000.0).toLong())
+                        }
+                        val staleIds = mutableSetOf<Int>()
+                        if (oldFid > 0 && oldFid != resolvedAltFid) staleIds.add(oldFid)
+                        oldParts?.forEach { p ->
+                            if (p.fileId > 0 && p.fileId != resolvedAltFid && resolvedAltParts?.any { it.fileId == p.fileId } != true) {
+                                staleIds.add(p.fileId)
+                            }
+                        }
+                        if (staleIds.isNotEmpty()) {
+                            engine.releaseSpecificVideoFiles(staleIds)
+                        }
+                        val altSummary = formatFluidAlternativeSummary(castLightAlt)
+                        withContext(Dispatchers.Main) {
+                            if (!isFinishing && !isDestroyed && isGoogleCasting && loadGen == googleCastLoadGeneration.get()) {
+                                currentFileId = resolvedAltFid
+                                multipartParts = resolvedAltParts
+                                storedSevenZipArchive = resolvedAltStored7z
+                                currentEffectiveFileSize = resolvedAltSize
+                                currentMimeType = castLightAlt.mimeType.ifBlank { "video/mp4" }
+                                currentPlayUrl = newLocalUrl
+                                castStreamUrl = if (lanIp != null && activeLss.listeningPort > 0) {
+                                    "http://$lanIp:${activeLss.listeningPort}/stream/cast.mp4"
+                                } else {
+                                    null
+                                }
+                                cachedAudioOptions = emptyList()
+                                cachedSubtitleOptions = emptyList()
+                                exoCurrentlySelectedAudioOrdinal = null
+                                exoCurrentlySelectedSubtitleOrdinal = null
+                                userSelectedAudioOrdinal = null
+                                userSelectedAudioTrackNum = null
+                                userSubtitleMode = MatroskaEbmlTrackPatcher.SubtitlePatchMode.DISABLE_ALL
+                                userSelectedSubtitleOrdinal = null
+                                userSelectedSubtitleTrackNum = null
+                                if (!castLightAlt.multipartJson.isNullOrBlank()) {
+                                    intent.putExtra(EXTRA_MULTIPART_JSON, castLightAlt.multipartJson)
+                                } else {
+                                    intent.removeExtra(EXTRA_MULTIPART_JSON)
+                                }
+                                intent.putExtra(EXTRA_FILE_ID, resolvedAltFid)
+                                intent.putExtra(EXTRA_MSG_ID, castLightAlt.msgId)
+                                intent.putExtra(EXTRA_FILE_SIZE, resolvedAltSize)
+                                intent.putExtra(EXTRA_MIME_TYPE, currentMimeType)
+                                if (castLightAlt.estimatedMbps > 0.0) {
+                                    intent.putExtra(EXTRA_ESTIMATED_BITRATE_MBPS, castLightAlt.estimatedMbps)
+                                } else {
+                                    intent.removeExtra(EXTRA_ESTIMATED_BITRATE_MBPS)
+                                }
+                                prewarmMatroskaTrackCatalog(activeLss)
+                                CastSessionCoordinator.beginGoogleCastConnecting(
+                                    context = this@PlayerActivity,
+                                    streamServer = activeLss,
+                                    media = buildCurrentCastMediaMetadata(),
+                                    trackState = buildCurrentTrackSelectionState(),
+                                    tvName = activeCastTvName,
+                                    deviceId = activeCastDeviceId,
+                                    startPosMs = resumeAtMs,
+                                    knownDurationMs = lastKnownLocalDurationMs
+                                )
+                                CastSessionCoordinator.attachGoogleCastMediaLoaded(
+                                    context = this@PlayerActivity,
+                                    session = session,
+                                    startPosMs = resumeAtMs,
+                                    knownDurationMs = lastKnownLocalDurationMs
+                                )
+                                Toast.makeText(
+                                    this@PlayerActivity,
+                                    "📺 Copia fluida seleccionada para Cast ($altSummary)",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "Auto-switch to light Google Cast copy skipped: ${e.message}")
+                }
+            }
+            if (activeLss != null) {
+                try {
+                    activeLss.getOrParseMatroskaHeaderInfo()
                 } catch (_: Exception) {}
             }
-            if (loadGen != googleCastLoadGeneration.get()) return@Thread
+            if (!isActive || !isGoogleCasting || loadGen != googleCastLoadGeneration.get()) return@launch
             syncTrackSelectionToStreamServer()
             // Pre-warm subtitles BEFORE closing the old video socket so Chromecast never auto-reconnects
             // on the old stream while subtitle cues are being extracted!
-            val vttUrl = if (lanIp != null && lss != null) {
+            val vttUrl = if (lanIp != null && activeLss != null) {
                 try {
-                    lss.resolveLanGoogleCastSubtitleVttUrl(lanIp, resumeAtMs)
+                    activeLss.resolveLanGoogleCastSubtitleVttUrl(lanIp, resumeAtMs)
                 } catch (_: Exception) {
                     null
                 }
             } else {
                 null
             }
-            if (loadGen != googleCastLoadGeneration.get()) return@Thread
+            if (!isActive || !isGoogleCasting || loadGen != googleCastLoadGeneration.get()) return@launch
             val streamUrl = when {
-                lanIp != null && lss != null && lss.listeningPort > 0 -> lss.resolveLanGoogleCastUrl(lanIp)
-                else -> castStreamUrl ?: return@Thread
+                lanIp != null && activeLss != null && activeLss.listeningPort > 0 -> activeLss.resolveLanGoogleCastUrl(lanIp)
+                else -> castStreamUrl ?: return@launch
             }
-            val slotUrls = if (lanIp != null && lss != null && lss.listeningPort > 0) {
-                lss.buildGoogleCastSubtitleTrackSlots(lanIp)
+            val slotUrls = if (lanIp != null && activeLss != null && activeLss.listeningPort > 0) {
+                activeLss.buildGoogleCastSubtitleTrackSlots(lanIp)
             } else {
                 emptyList()
             }
             val durHint = getCurrentEffectiveDurationMs()
 
-            runOnUiThread {
-                if (isFinishing || isDestroyed || loadGen != googleCastLoadGeneration.get()) return@runOnUiThread
+            withContext(Dispatchers.Main) {
+                if (isFinishing || isDestroyed || !isGoogleCasting || loadGen != googleCastLoadGeneration.get()) return@withContext
                 val mediaInfoBuilder = MediaInfo.Builder(streamUrl)
                     .setContentType("video/mp4")
                     .setStreamType(MediaInfo.STREAM_TYPE_BUFFERED)
@@ -4144,9 +5136,9 @@ class PlayerActivity : AppCompatActivity() {
                 }
 
                 session.remoteMediaClient?.load(loadRequestBuilder.build())
-                Toast.makeText(this, "📺 Enviando a $activeCastTvName...", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this@PlayerActivity, "📺 Enviando a $activeCastTvName...", Toast.LENGTH_SHORT).show()
             }
-        }.start()
+        }
     }
 
     private fun showUnifiedCastDialog() {
@@ -4306,7 +5298,9 @@ class PlayerActivity : AppCompatActivity() {
 
         syncTrackSelectionToStreamServer()
 
-        scope.launch {
+        val launchGen = dlnaLaunchGeneration.incrementAndGet()
+        dlnaLaunchJob?.cancel()
+        dlnaLaunchJob = scope.launch {
             val plan = lss.buildLanDlnaStreamPlan(
                 lanIp = lanIp,
                 targetDevice = device,
@@ -4316,6 +5310,9 @@ class PlayerActivity : AppCompatActivity() {
                 forceAudioTranscode = forceAudioTranscode,
                 forceSubtitleBurnIn = forceSubtitleBurnIn
             )
+            if (!isActive || !isDlnaCasting || launchGen != dlnaLaunchGeneration.get() || isFinishing || isDestroyed) {
+                return@launch
+            }
             val resolvedDurMs = lss.getKnownDurationMs().takeIf { it > 0L } ?: durHintMs
             if (resolvedDurMs > 0L) {
                 lastKnownLocalDurationMs = resolvedDurMs
@@ -4368,6 +5365,8 @@ class PlayerActivity : AppCompatActivity() {
         requestNotificationPermissionIfNeeded()
 
         // End any active Google Cast session cleanly without resuming local ExoPlayer
+        googleCastLoadGeneration.incrementAndGet()
+        googleCastLoadJob?.cancel()
         if (isGoogleCasting || sessionManager?.currentCastSession != null) {
             suppressLocalResumeOnCastEnd = true
             isGoogleCasting = false
@@ -4498,6 +5497,8 @@ class PlayerActivity : AppCompatActivity() {
         requestNotificationPermissionIfNeeded()
         val resumePosMs = getCurrentEffectivePositionMs()
 
+        dlnaLaunchGeneration.incrementAndGet()
+        dlnaLaunchJob?.cancel()
         if (isDlnaCasting) {
             dlnaController.stopSession(notifyListener = false)
             localStreamServer?.stopLiveTranscode()
@@ -4543,15 +5544,26 @@ class PlayerActivity : AppCompatActivity() {
             }
         } catch (e: Exception) {
             Log.e(TAG, "Google Cast route select error: ${e.message}", e)
+            googleCastLoadGeneration.incrementAndGet()
+            googleCastLoadJob?.cancel()
             CastSessionCoordinator.detachCastToLocalPlayback(this)
             isGoogleCasting = false
+            activeCastDeviceId = null
+            activeCastTvName = ""
+            layoutCastStatusCard.visibility = View.GONE
             loadingSpinner.visibility = View.GONE
+            releaseCastLocks()
+            updateCastUiIndicators()
             Toast.makeText(this, "No se pudo conectar con ${tv.name}", Toast.LENGTH_SHORT).show()
             resumeLocalPlayerAfterCast(resumePosMs)
         }
     }
 
     private fun disconnectCastAndResumeLocally() {
+        googleCastLoadGeneration.incrementAndGet()
+        googleCastLoadJob?.cancel()
+        dlnaLaunchGeneration.incrementAndGet()
+        dlnaLaunchJob?.cancel()
         suppressLocalResumeOnCastEnd = true
         val fallbackPos = getCurrentEffectivePositionMs()
         val (handedOffServer, coordinatorResumePosMs) = CastSessionCoordinator.detachCastToLocalPlayback(this)
@@ -4595,6 +5607,7 @@ class PlayerActivity : AppCompatActivity() {
      * gets 100% of Wi-Fi + TDLib bandwidth and the device reclaims ~32-64 MB of RAM immediately.
      */
     private fun parkLocalPlayerForCasting(positionMs: Long) {
+        errorRetryHandler.removeCallbacksAndMessages(null)
         xrayController?.hideAllImmediate()
         player?.currentTracks?.let { snapshotExoTracksCatalog(it) }
         val dur = player?.duration ?: 0L
@@ -4913,12 +5926,21 @@ class PlayerActivity : AppCompatActivity() {
 
         // Cancel any previous in-flight resolution & tear down previous stream immediately
         streamStartupJob?.cancel()
+        googleCastLoadGeneration.incrementAndGet()
+        googleCastLoadJob?.cancel()
+        dlnaLaunchGeneration.incrementAndGet()
+        dlnaLaunchJob?.cancel()
+        localProgressTrackingJob?.cancel()
+        localProgressTrackingJob = null
+        localProgressTrackingStarted = false
+        errorRetryHandler.removeCallbacksAndMessages(null)
         val prevFileId = currentFileId
         val prevParts = multipartParts
         val prevServer = localStreamServer
         localStreamServer = null
 
         seekDebounceHandler.removeCallbacksAndMessages(null)
+        blackVideoWatchdogHandler.removeCallbacksAndMessages(null)
         pendingSeekTargetMs = null
         try {
             player?.stop()
@@ -4956,11 +5978,24 @@ class PlayerActivity : AppCompatActivity() {
         nextEpisodeTriggered = false
         hasRenderedLiveVideoFrame = false
         mutedPendingInitialLiveSeek = false
+        blackVideoRecoveryAttempts = 0
+        lastPlayUrlStartOffsetMs = 0L
+        seekAfterFirstFrameMs = null
+        unmuteOnNextReadyAfterRecovery = false
+        blackVideoWatchdogHandler.removeCallbacksAndMessages(null)
         releasedWhileBackgrounded = false
+        val wasUsingForcedSwVideo = forceSoftwareVideoForCurrentItem
+        forceSoftwareVideoForCurrentItem = false
+        if (wasUsingForcedSwVideo) {
+            // Rebuild ExoPlayer with hardware-first renderer ordering for the new episode/channel
+            releaseLocalExoPlayerAndTrimAllocator()
+        }
         ioErrorRetryCount = 0
         decoderErrorRetryCount = 0
 
         setIntent(newIntent)
+        alternativeVersions = parseAlternativeVersionsJson(newIntent.getStringExtra(EXTRA_ALTERNATIVE_VERSIONS_JSON))
+        resetFluidRebufferTracking()
         multipartParts = newParts
         storedSevenZipArchive = newStored7z
         currentFileId = initialNextFileId
@@ -5060,9 +6095,15 @@ class PlayerActivity : AppCompatActivity() {
                 } else {
                     null
                 }
-                val inspectedDurMs = withTimeoutOrNull(4_500L) {
-                    withContext(Dispatchers.IO) { lss.inspectInitialDurationMs() }
-                } ?: 0L
+                val startSec = newIntent.getStringExtra(EXTRA_PROGRESS)?.toFloatOrNull()?.toInt() ?: 0
+                var startMs = if (startSec > 2) startSec * 1000L else 0L
+                val inspectedDurMs = if (isLiveTvMode && startMs > 0L) {
+                    withTimeoutOrNull(4_500L) {
+                        withContext(Dispatchers.IO) { lss.inspectInitialDurationMs() }
+                    } ?: 0L
+                } else {
+                    0L
+                }
                 if (!isActive || isFinishing || isDestroyed || isCleanedUp) return@withContext
                 if (inspectedDurMs > 0L) {
                     lastKnownLocalDurationMs = inspectedDurMs
@@ -5072,14 +6113,13 @@ class PlayerActivity : AppCompatActivity() {
                 if (updatedSz > currentEffectiveFileSize && multipartParts.isNullOrEmpty()) {
                     currentEffectiveFileSize = updatedSz
                 }
+                syncAdaptiveLoadControlBitrate()
                 prewarmMatroskaTrackCatalog(lss)
 
                 if (player == null) {
                     initExoPlayer()
                 }
 
-                val startSec = newIntent.getStringExtra(EXTRA_PROGRESS)?.toFloatOrNull()?.toInt() ?: 0
-                var startMs = if (startSec > 2) startSec * 1000L else 0L
                 if (isLiveTvMode && startMs > 0L && inspectedDurMs >= 300_000L) {
                     val sqz = liveTvSqueezeController
                     val effEndMs = sqz?.resolveEffectiveBroadcastEndMs(inspectedDurMs) ?: inspectedDurMs
@@ -5178,6 +6218,7 @@ class PlayerActivity : AppCompatActivity() {
         isActivityPausedForLifecycle = false
         activePlayerRef = WeakReference(this)
         backgroundReleaseHandler.removeCallbacks(backgroundIdleReleaseRunnable)
+        TelegramEngine.getInstance(applicationContext).onAppForegrounded()
         if (!isInPipModeCompat()) {
             hideSystemUI()
         }
@@ -5219,57 +6260,64 @@ class PlayerActivity : AppCompatActivity() {
             return
         }
         val engine = TelegramEngine.getInstance(this)
-        val useNodeJsProxy = intent.getBooleanExtra("USE_NODEJS_PROXY", false)
-        val resumeUrl: String
-        if (useNodeJsProxy) {
-            resumeUrl = "http://127.0.0.1:3000/stream"
-        } else {
-            val ramBudget = StorageAndRamHygiene.resolvePlayerRamBudget(this)
-            val lss = LocalStreamServer(engine, localPrefetchBufferBytes = ramBudget.localServerPrefetchBytes)
-            val lssUrl = lss.start(
-                fileId = currentFileId,
-                totalSize = currentEffectiveFileSize,
-                mimeType = currentMimeType,
-                multipartParts = multipartParts,
-                storedSevenZip = storedSevenZipArchive,
-                archiveError = { message ->
-                    runOnUiThread {
-                        if (!isFinishing && !isDestroyed) {
-                            Toast.makeText(this, message, Toast.LENGTH_LONG).show()
-                            finish()
+        if (!isInPipModeCompat()) {
+            loadingSpinner.visibility = View.VISIBLE
+        }
+        streamStartupJob?.cancel()
+        streamStartupJob = scope.launch {
+            // Wait for any foreground TDLib socket reset triggered by onAppForegrounded() before pulling video chunks
+            engine.ensureLiveConnection(forceSocketReset = false, reason = "player-resume")
+            if (!isActive || isFinishing || isDestroyed || isCleanedUp || isAnyCastActive()) return@launch
+            withContext(Dispatchers.Main) {
+                if (!isActive || isFinishing || isDestroyed || isCleanedUp || isAnyCastActive()) return@withContext
+                val ramBudget = StorageAndRamHygiene.resolvePlayerRamBudget(this@PlayerActivity)
+                val lss = LocalStreamServer(engine, localPrefetchBufferBytes = ramBudget.localServerPrefetchBytes)
+                val resumeUrl = lss.start(
+                    fileId = currentFileId,
+                    totalSize = currentEffectiveFileSize,
+                    mimeType = currentMimeType,
+                    multipartParts = multipartParts,
+                    storedSevenZip = storedSevenZipArchive,
+                    archiveError = { message ->
+                        runOnUiThread {
+                            if (!isFinishing && !isDestroyed) {
+                                Toast.makeText(this@PlayerActivity, message, Toast.LENGTH_LONG).show()
+                                finish()
+                            }
                         }
                     }
+                )
+                localStreamServer = lss
+                prewarmMatroskaTrackCatalog(lss)
+                val wifiIp = LanNetworkUtils.getBestLanIpv4(this@PlayerActivity)
+                castStreamUrl = if (wifiIp != null && lss.listeningPort > 0) {
+                    "http://$wifiIp:${lss.listeningPort}/stream/cast.mp4"
+                } else {
+                    null
                 }
-            )
-            localStreamServer = lss
-            prewarmMatroskaTrackCatalog(lss)
-            val wifiIp = LanNetworkUtils.getBestLanIpv4(this)
-            castStreamUrl = if (wifiIp != null && lss.listeningPort > 0) {
-                "http://$wifiIp:${lss.listeningPort}/stream/cast.mp4"
-            } else {
-                null
+                currentPlayUrl = resumeUrl
+                if (player == null) {
+                    initExoPlayer()
+                }
+                val resumeMs = if (isLiveTvMode && liveTvTunedAtEpochMs > 0L) {
+                    val elapsedSec = ((System.currentTimeMillis() - liveTvTunedAtEpochMs).coerceAtLeast(0L)) / 1000L
+                    (liveTvBaseOffsetSec + elapsedSec) * 1000L
+                } else {
+                    savedPosition.coerceAtLeast(0L)
+                }
+                playUrl(resumeUrl, resumeMs)
+                if (!wasPlaying && !isPremiereSyncLocked && !isLiveTvMode) {
+                    player?.pause()
+                }
             }
-            resumeUrl = lssUrl
-        }
-        currentPlayUrl = resumeUrl
-        if (player == null) {
-            initExoPlayer()
-        }
-        val resumeMs = if (isLiveTvMode && liveTvTunedAtEpochMs > 0L) {
-            val elapsedSec = ((System.currentTimeMillis() - liveTvTunedAtEpochMs).coerceAtLeast(0L)) / 1000L
-            (liveTvBaseOffsetSec + elapsedSec) * 1000L
-        } else {
-            savedPosition.coerceAtLeast(0L)
-        }
-        playUrl(resumeUrl, resumeMs)
-        if (!wasPlaying && !isPremiereSyncLocked && !isLiveTvMode) {
-            player?.pause()
         }
     }
 
     private fun releaseHeavyResourcesWhileBackgrounded() {
         if (releasedWhileBackgrounded || isCleanedUp || isFinishing || isDestroyed) return
-        if (isAnyCastActive() || isInPipModeCompat()) return
+        if (isAnyCastActive()) return
+        // Visible PiP stays in STARTED; only release when activity is genuinely stopped/hidden
+        if (isInPipModeCompat() && lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) return
 
         Log.i(TAG, "🧹 Reclaiming ExoPlayer + LocalStreamServer + TDLib cache while PlayerActivity is idle in background")
         liveTvAutoAdvancePending = false
@@ -5282,6 +6330,7 @@ class PlayerActivity : AppCompatActivity() {
         xrayController?.trimMemory(isUiHidden = true)
         unifiedTvDiscovery?.stopActiveDiscovery()
         seekDebounceHandler.removeCallbacksAndMessages(null)
+        blackVideoWatchdogHandler.removeCallbacksAndMessages(null)
         pendingSeekTargetMs = null
 
         releaseLocalExoPlayerAndTrimAllocator()
@@ -5296,9 +6345,15 @@ class PlayerActivity : AppCompatActivity() {
             multipartParts?.forEach { if (it.fileId > 0) add(it.fileId) }
         }
         engine.purgeAllStreamingCaches(idsToPurge)
-        val appCacheDir = applicationContext.cacheDir
+        val appCtx = applicationContext
         StorageAndRamHygiene.launchBackgroundHygiene {
-            StorageAndRamHygiene.cleanEphemeralCacheArtifacts(appCacheDir)
+            StorageAndRamHygiene.cleanEphemeralCacheArtifacts(
+                cacheDir = appCtx.cacheDir,
+                externalDownloadsDir = runCatching {
+                    appCtx.getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS)
+                }.getOrNull(),
+                externalCacheDir = runCatching { appCtx.externalCacheDir }.getOrNull()
+            )
         }
         MainActivity.trimWebViewMemoryFromBackgroundIfIdle()
         releasedWhileBackgrounded = true
@@ -5312,12 +6367,12 @@ class PlayerActivity : AppCompatActivity() {
             xrayController?.trimMemory(isUiHidden = isUiHidden)
         }
         if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN &&
-            !lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED) &&
+            isUiHidden &&
             !isAnyCastActive() &&
-            !isInPipModeCompat() &&
             !isFinishing
         ) {
             backgroundReleaseHandler.removeCallbacks(backgroundIdleReleaseRunnable)
+            TelegramEngine.getInstance(applicationContext).onAppBackgrounded()
             releaseHeavyResourcesWhileBackgrounded()
         }
     }
@@ -5382,12 +6437,19 @@ class PlayerActivity : AppCompatActivity() {
     override fun onStop() {
         super.onStop()
         backgroundReleaseHandler.removeCallbacks(backgroundIdleReleaseRunnable)
-        if (!isInPipModeCompat() && !isAnyCastActive()) {
+        if (!isAnyCastActive()) {
             unifiedTvDiscovery?.stopActiveDiscovery()
         }
         if (isFinishing) {
             cleanup()
-        } else if (!isAnyCastActive() && !isInPipModeCompat()) {
+        } else if (!isAnyCastActive()) {
+            // Note: visible PiP stays in STARTED and does NOT enter onStop(). Reaching onStop() means
+            // the player (including PiP) is genuinely hidden (screen off, Home, or dismissed).
+            if (player?.isPlaying == true) {
+                wasPlaying = true
+                player?.pause()
+            }
+            TelegramEngine.getInstance(applicationContext).onAppBackgrounded()
             backgroundReleaseHandler.postDelayed(backgroundIdleReleaseRunnable, BACKGROUND_IDLE_RELEASE_MS)
         }
     }
@@ -5399,6 +6461,8 @@ class PlayerActivity : AppCompatActivity() {
         controlsHandler.removeCallbacksAndMessages(null)
         seekBarHandler.removeCallbacksAndMessages(null)
         seekDebounceHandler.removeCallbacksAndMessages(null)
+        blackVideoWatchdogHandler.removeCallbacksAndMessages(null)
+        errorRetryHandler.removeCallbacksAndMessages(null)
         pendingSeekTargetMs = null
 
         cleanup()
@@ -5412,11 +6476,26 @@ class PlayerActivity : AppCompatActivity() {
         liveTvZapPending = false
         streamStartupJob?.cancel()
         streamStartupJob = null
+        googleCastLoadGeneration.incrementAndGet()
+        googleCastLoadJob?.cancel()
+        googleCastLoadJob = null
+        dlnaLaunchGeneration.incrementAndGet()
+        dlnaLaunchJob?.cancel()
+        dlnaLaunchJob = null
+        localProgressTrackingJob?.cancel()
+        localProgressTrackingJob = null
+        localProgressTrackingStarted = false
+        try { activeTrackDialog?.dismiss() } catch (_: Exception) {}
+        activeTrackDialog = null
+        try { activeCastDialog?.dismiss() } catch (_: Exception) {}
+        activeCastDialog = null
         backgroundReleaseHandler.removeCallbacksAndMessages(null)
         titleHandler.removeCallbacksAndMessages(null)
         controlsHandler.removeCallbacksAndMessages(null)
         seekBarHandler.removeCallbacksAndMessages(null)
         seekDebounceHandler.removeCallbacksAndMessages(null)
+        blackVideoWatchdogHandler.removeCallbacksAndMessages(null)
+        errorRetryHandler.removeCallbacksAndMessages(null)
         pendingSeekTargetMs = null
 
         val newerActivePlayer = activePlayerRef?.get()?.takeIf {
@@ -5491,8 +6570,6 @@ class PlayerActivity : AppCompatActivity() {
 
         val ownedServer = localStreamServer
         localStreamServer = null
-        try { proxyServer?.stop() } catch (_: Exception) {}
-        proxyServer = null
         try { ownedServer?.stop() } catch (_: Exception) {}
 
         val engine = TelegramEngine.getInstance(this)
@@ -5511,11 +6588,16 @@ class PlayerActivity : AppCompatActivity() {
                 engine.releaseSpecificVideoFiles(safeUnusedIds)
             }
         } else {
-            com.cineflix.android.GramJSStreamManager.currentPlaybackId = ""
             engine.purgeAllStreamingCaches(idsToPurge)
-            val appCacheDir = applicationContext.cacheDir
+            val appCtx = applicationContext
             StorageAndRamHygiene.launchBackgroundHygiene {
-                StorageAndRamHygiene.cleanEphemeralCacheArtifacts(appCacheDir)
+                StorageAndRamHygiene.cleanEphemeralCacheArtifacts(
+                    cacheDir = appCtx.cacheDir,
+                    externalDownloadsDir = runCatching {
+                        appCtx.getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS)
+                    }.getOrNull(),
+                    externalCacheDir = runCatching { appCtx.externalCacheDir }.getOrNull()
+                )
             }
         }
 
@@ -5532,16 +6614,17 @@ class PlayerActivity : AppCompatActivity() {
         season: String,
         episode: String
     ) {
-        if (localProgressTrackingStarted || phone.isEmpty() || contentId.isEmpty()) return
+        if (isLiveTvMode || localProgressTrackingStarted || phone.isEmpty() || contentId.isEmpty()) return
         localProgressTrackingStarted = true
         startProgressTracking(phone, contentId, season, episode)
     }
 
     private fun startProgressTracking(phone: String, contentId: String, season: String, episode: String) {
-        scope.launch {
+        localProgressTrackingJob?.cancel()
+        localProgressTrackingJob = scope.launch {
             while (isActive) {
                 delay(30_000)
-                if (isAnyCastActive()) continue
+                if (isAnyCastActive() || isLiveTvMode) continue
                 try {
                     val currentPos = getCurrentEffectivePositionMs()
                     val durationMs = getCurrentEffectiveDurationMs()

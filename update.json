@@ -1,10 +1,10 @@
 {
   "android": {
-    "version": 70,
+    "version": 75,
     "url": "https://cineflixapp.duckdns.org/cineflix.apk"
   },
   "android_tv": {
-    "version": 70,
+    "version": 75,
     "url": "https://cineflixapp.duckdns.org/cineflix.apk"
   }
 }

@@ -470,7 +470,9 @@ class LiveTvSqueezeBackController(
     private var upNextSummary: UpNextSummary? = parseUpNextJson(descriptor.initialUpNextJson)
     private var otherChannels: List<OtherChannelCardData> = parseOtherChannelsJson(descriptor.initialOtherChannelsJson)
 
-    private var durationReported = false
+    @Volatile private var durationReported = false
+    private var lastPlanContinuityJson: String = descriptor.initialContinuityJson
+    private var lastPlanRealDurSec: Int = 0
     private var reportInFlight = false
     private var reportRetryAfterElapsedMs = 0L
     private var preCreditsContinuitySynced = false
@@ -606,13 +608,18 @@ class LiveTvSqueezeBackController(
             syncActiveChannelContinuityFromEpgAsync(realDurSec)
         }
 
-        currentPlan = evaluateContinuityPlan(
-            serverContinuityJson = serverContinuityJson,
-            realDurationSec = realDurSec,
-            mediaType = descriptor.mediaType,
-            manualCreditsStartSec = descriptor.manualCreditsStartSec,
-            introDbCreditsMs = descriptor.introDbCreditsMs
-        )
+        val jsonSnapshot = serverContinuityJson
+        if (jsonSnapshot != lastPlanContinuityJson || realDurSec != lastPlanRealDurSec) {
+            lastPlanContinuityJson = jsonSnapshot
+            lastPlanRealDurSec = realDurSec
+            currentPlan = evaluateContinuityPlan(
+                serverContinuityJson = jsonSnapshot,
+                realDurationSec = realDurSec,
+                mediaType = descriptor.mediaType,
+                manualCreditsStartSec = descriptor.manualCreditsStartSec,
+                introDbCreditsMs = descriptor.introDbCreditsMs
+            )
+        }
 
         if (!cutDispatched && shouldTriggerSynchronizedCut(playheadSec, currentPlan)) {
             cutDispatched = true
@@ -646,6 +653,7 @@ class LiveTvSqueezeBackController(
         val wasSqueezed = isSqueezed
         surfaceAnimator?.cancel()
         surfaceAnimator = null
+        overlayRoot?.animate()?.cancel()
         isSqueezed = false
         lastLayoutCw = 0
         lastLayoutCh = 0
@@ -670,6 +678,7 @@ class LiveTvSqueezeBackController(
         isDestroyed = true
         mainHandler.removeCallbacksAndMessages(null)
         restoreFullscreenImmediate()
+        overlayRoot?.animate()?.cancel()
         overlayRoot?.let { rootContainer.removeView(it) }
         overlayRoot = null
         channelCardViews.clear()

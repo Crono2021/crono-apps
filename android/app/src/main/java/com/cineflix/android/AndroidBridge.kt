@@ -42,8 +42,25 @@ class AndroidBridge(
     @JavascriptInterface
     fun getSystemVersion(): String = TelegramEngine.resolveSystemVersion()
 
+    @JavascriptInterface
+    fun getLastMeasuredMbps(): Double = engine.getLastMeasuredMbps()
+
+    @JavascriptInterface
+    fun getDeviceCapabilitiesJson(): String {
+        return try {
+            com.cineflix.android.util.StorageAndRamHygiene.buildDeviceCapabilitiesJson(
+                context = context,
+                isCastActive = com.cineflix.android.ui.player.cast.CastSessionCoordinator.isCastingActive,
+                lastMeasuredMbps = engine.getLastMeasuredMbps(),
+                videoCacheLimitBytes = engine.getCurrentVideoCacheLimitBytes()
+            )
+        } catch (e: Throwable) {
+            Log.w(TAG, "getDeviceCapabilitiesJson fallback: ${e.message}")
+            "{}"
+        }
+    }
+
     init {
-        GramJSStreamManager.webView = webView
         scope.launch {
             engine.authState.collect { authState ->
                 val state = when (authState) {
@@ -223,6 +240,35 @@ class AndroidBridge(
         }
     }
 
+    /**
+     * Launch an external Telegram deep link (e.g. tg://login?token=...) natively
+     * so mobile APK users can link their Telegram account in 1 tap without typing OTP codes.
+     * Returns true if an activity handled the intent, false otherwise.
+     */
+    @JavascriptInterface
+    fun openExternalUrl(url: String?): Boolean {
+        val clean = url?.trim().orEmpty()
+        if (clean.isEmpty()) return false
+        val lower = clean.lowercase(java.util.Locale.US)
+        val allowed = lower.startsWith("tg://") ||
+            lower.startsWith("https://t.me/") ||
+            lower.startsWith("https://telegram.me/")
+        if (!allowed) {
+            android.util.Log.w("AndroidBridge", "Blocked disallowed external URL scheme: $clean")
+            return false
+        }
+        return try {
+            val intent = Intent(Intent.ACTION_VIEW, android.net.Uri.parse(clean)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+            true
+        } catch (e: Throwable) {
+            android.util.Log.w("AndroidBridge", "Could not open external URL ($clean): ${e.message}")
+            false
+        }
+    }
+
     // â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     // Bot methods (called by callNativeDataAsync in telegram.js)
     // â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
@@ -372,6 +418,12 @@ class AndroidBridge(
     @Volatile
     private var pendingPlaybackMetaAtElapsedMs: Long = 0L
 
+    @Volatile
+    private var pendingAlternativesJson: String? = null
+
+    @Volatile
+    private var pendingAlternativesAtElapsedMs: Long = 0L
+
     @JavascriptInterface
     fun setNextPlaybackMetadata(jsonStr: String) {
         val clean = jsonStr.takeIf { it.isNotBlank() }
@@ -380,9 +432,18 @@ class AndroidBridge(
     }
 
     @JavascriptInterface
+    fun setNextPlaybackAlternatives(jsonStr: String) {
+        val clean = jsonStr.takeIf { it.isNotBlank() && it != "[]" && it != "null" }
+        pendingAlternativesJson = clean
+        pendingAlternativesAtElapsedMs = if (clean != null) android.os.SystemClock.elapsedRealtime() else 0L
+    }
+
+    @JavascriptInterface
     fun closeLiveTvPip() {
         pendingPlaybackMetaJson = null
         pendingPlaybackMetaAtElapsedMs = 0L
+        pendingAlternativesJson = null
+        pendingAlternativesAtElapsedMs = 0L
         PlayerActivity.finishActiveLiveTvInstanceIfAny()
     }
 
@@ -408,6 +469,16 @@ class AndroidBridge(
     }
 
     private fun applyPendingPlaybackMetaToIntent(intent: Intent, progressFallback: String? = null) {
+        val altRaw = pendingAlternativesJson
+        val altSavedAt = pendingAlternativesAtElapsedMs
+        pendingAlternativesJson = null
+        pendingAlternativesAtElapsedMs = 0L
+        if (!altRaw.isNullOrBlank() &&
+            (altSavedAt <= 0L || (android.os.SystemClock.elapsedRealtime() - altSavedAt) <= 120_000L)
+        ) {
+            intent.putExtra(PlayerActivity.EXTRA_ALTERNATIVE_VERSIONS_JSON, altRaw)
+        }
+
         val raw = pendingPlaybackMetaJson ?: return
         val savedAtElapsed = pendingPlaybackMetaAtElapsedMs
         pendingPlaybackMetaJson = null
@@ -417,6 +488,15 @@ class AndroidBridge(
         }
         try {
             val obj = JSONObject(raw)
+            val embeddedAlts = obj.optJSONArray("alternatives")?.toString()
+                ?: obj.optString("alternativesJson", "").trim().takeIf { it.isNotEmpty() && it != "null" }
+            if (!embeddedAlts.isNullOrBlank()) {
+                intent.putExtra(PlayerActivity.EXTRA_ALTERNATIVE_VERSIONS_JSON, embeddedAlts)
+            }
+            val estMbps = obj.optDouble("estimatedMbps", 0.0)
+            if (estMbps.isFinite() && estMbps > 0.0) {
+                intent.putExtra(PlayerActivity.EXTRA_ESTIMATED_BITRATE_MBPS, estMbps)
+            }
             val isLiveTv = obj.optBoolean("isLiveTv", false)
             val chId = obj.optString("channelId", "").trim()
             val chLabel = obj.optString("channelLabel", "").trim()
@@ -489,10 +569,10 @@ class AndroidBridge(
         PlayerActivity.markLaunchDispatched()
         runOnUiThread {
             PlayerActivity.markLaunchDispatched()
-            // If PlayerActivity is currently floating in 16:9 Picture-in-Picture and the user zapped
-            // to another Live TV channel (without requesting fullscreen expansion), switch the stream
-            // directly in-process so the floating Mini-TV stays docked over the guide!
-            if (PlayerActivity.dispatchNewIntentToActivePipIfStayInPip(intent)) {
+            // Route Live TV zaps & auto-advances directly in-process to an active fullscreen or
+            // stay-in-PiP PlayerActivity so Android 14/15 Background Activity Launch (BAL) never
+            // drops the transition when MainActivity is stopped in the background.
+            if (PlayerActivity.dispatchNewIntentToActivePlayerInProcess(intent)) {
                 MainActivity.scheduleRePauseWebViewAfterHeadlessLaunch()
                 return@runOnUiThread
             }
@@ -587,7 +667,6 @@ class AndroidBridge(
         val intent = Intent(context, PlayerActivity::class.java).apply {
             putExtra(PlayerActivity.EXTRA_CHAT_ID,   chatId.toLongOrNull()   ?: 0L)
             putExtra(PlayerActivity.EXTRA_MSG_ID,    msgId.toLongOrNull()    ?: 0L)
-            putExtra("EXTRA_PLAYBACK_ID", GramJSStreamManager.currentPlaybackId)
 
             if (multipartJson != null) {
                 putExtra(PlayerActivity.EXTRA_MULTIPART_JSON, multipartJson)
@@ -678,9 +757,12 @@ class AndroidBridge(
     // Cinema Screen Playback (16-bit retro room in WebView)
     // ──────────────────────────────────────────────────────────────────────────
 
-    private var cineScreenServer: com.cineflix.android.ui.player.CineScreenStreamServer? = null
+    private val cineScreenLock = Any()
+    private val cineScreenGeneration = java.util.concurrent.atomic.AtomicLong(0L)
+    @Volatile private var cineScreenServer: com.cineflix.android.ui.player.CineScreenStreamServer? = null
     @Volatile private var cineCurrentVideoInfo: TelegramEngine.VideoInfo? = null
     @Volatile private var cineCurrentMovieTitle: String = ""
+    @Volatile private var activeUpdateReceiver: android.content.BroadcastReceiver? = null
 
     @JavascriptInterface
     fun startCineScreenStream(queryId: String, searchTitle: String, yearStr: String) {
@@ -694,6 +776,7 @@ class AndroidBridge(
 
     @JavascriptInterface
     fun startCineScreenStreamWithMultipart(queryId: String, searchTitle: String, yearStr: String, fileMsgIdStr: String, multipartJsonStr: String) {
+        val myGen = cineScreenGeneration.incrementAndGet()
         scope.launch {
             try {
                 if (engine.authState.value !is TelegramEngine.AuthState.Ready) {
@@ -724,6 +807,10 @@ class AndroidBridge(
                 if (videos.isEmpty() && yearStr.isNotBlank()) {
                     videos = engine.searchMovieByPayload("$searchTitle $yearStr")
                 }
+                if (cineScreenGeneration.get() != myGen) {
+                    callback(queryId, false, "CANCELLED")
+                    return@launch
+                }
                 if (videos.isEmpty()) {
                     callback(queryId, false, "NOT_FOUND")
                     return@launch
@@ -748,25 +835,57 @@ class AndroidBridge(
                 if (parsedParts != null) {
                     parsedParts = engine.ensureValidMultipartParts(parsedParts, picked.chatId)
                 }
-
-                try {
-                    cineScreenServer?.stop(keepCacheForImmediateHandoff = false, replacingWithNewStream = true)
-                } catch (_: Exception) {}
-                cineScreenServer = null
+                if (cineScreenGeneration.get() != myGen) {
+                    callback(queryId, false, "CANCELLED")
+                    return@launch
+                }
 
                 val totalSize = parsedParts?.sumOf { it.size }?.takeIf { it > 0 } ?: picked.fileSize
                 val firstFileId = parsedParts?.firstOrNull()?.fileId ?: picked.fileId
 
-                val server = com.cineflix.android.ui.player.CineScreenStreamServer(engine)
+                val ramBudget = com.cineflix.android.util.StorageAndRamHygiene.resolvePlayerRamBudget(context)
+                val server = com.cineflix.android.ui.player.CineScreenStreamServer(
+                    engine = engine,
+                    localPrefetchBufferBytes = ramBudget.localServerPrefetchBytes
+                )
+                val oldServer: com.cineflix.android.ui.player.CineScreenStreamServer?
+                synchronized(cineScreenLock) {
+                    if (cineScreenGeneration.get() != myGen) {
+                        callback(queryId, false, "CANCELLED")
+                        return@launch
+                    }
+                    oldServer = cineScreenServer
+                    cineScreenServer = null
+                }
+                try {
+                    oldServer?.stop(keepCacheForImmediateHandoff = false, replacingWithNewStream = true)
+                } catch (_: Exception) {}
                 val streamUrl = server.start(
                     fileId = firstFileId,
                     totalSize = totalSize,
                     mimeType = picked.mimeType.ifEmpty { "video/mp4" },
                     multipartParts = parsedParts
                 )
-                cineScreenServer = server
-                cineCurrentVideoInfo = picked
-                cineCurrentMovieTitle = searchTitle
+                var superseded = false
+                var racedPrev: com.cineflix.android.ui.player.CineScreenStreamServer? = null
+                synchronized(cineScreenLock) {
+                    if (cineScreenGeneration.get() != myGen) {
+                        superseded = true
+                    } else {
+                        racedPrev = cineScreenServer
+                        cineScreenServer = server
+                        cineCurrentVideoInfo = picked
+                        cineCurrentMovieTitle = searchTitle
+                    }
+                }
+                if (racedPrev != null && racedPrev !== server) {
+                    runCatching { racedPrev?.stop(keepCacheForImmediateHandoff = false, replacingWithNewStream = true) }
+                }
+                if (superseded) {
+                    runCatching { server.stop(keepCacheForImmediateHandoff = false, replacingWithNewStream = false) }
+                    callback(queryId, false, "CANCELLED")
+                    return@launch
+                }
 
                 val result = JSONObject().apply {
                     put("streamUrl", streamUrl)
@@ -791,12 +910,17 @@ class AndroidBridge(
     fun isCineScreenActive(): Boolean = cineScreenServer?.isActivelyRunning() == true
 
     private fun stopCineScreenStreamInternal(keepCacheForImmediateHandoff: Boolean) {
+        val srv: com.cineflix.android.ui.player.CineScreenStreamServer?
+        synchronized(cineScreenLock) {
+            cineScreenGeneration.incrementAndGet()
+            srv = cineScreenServer
+            cineScreenServer = null
+            cineCurrentVideoInfo = null
+            cineCurrentMovieTitle = ""
+        }
         try {
-            cineScreenServer?.stop(keepCacheForImmediateHandoff = keepCacheForImmediateHandoff)
+            srv?.stop(keepCacheForImmediateHandoff = keepCacheForImmediateHandoff)
         } catch (_: Exception) {}
-        cineScreenServer = null
-        cineCurrentVideoInfo = null
-        cineCurrentMovieTitle = ""
     }
 
     @JavascriptInterface
@@ -849,48 +973,102 @@ class AndroidBridge(
     @JavascriptInterface
     fun downloadAndInstallUpdate(url: String) {
         try {
-            // Delete previous update file if it exists to prevent "update-1.apk" renaming issues
-            val oldFile = java.io.File(
-                android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS),
-                "cineflix_update.apk"
+            val parsedUri = android.net.Uri.parse(url.trim())
+            val scheme = parsedUri.scheme?.lowercase(java.util.Locale.US).orEmpty()
+            val host = parsedUri.host?.lowercase(java.util.Locale.US).orEmpty()
+            val allowedHosts = setOf(
+                "cineflixapp.duckdns.org",
+                "github.com",
+                "raw.githubusercontent.com",
+                "objects.githubusercontent.com",
+                "release-assets.githubusercontent.com"
             )
-            if (oldFile.exists()) oldFile.delete()
+            if (scheme != "https" || host !in allowedHosts) {
+                Log.w("AndroidBridge", "Blocked untrusted APK update URL: $url")
+                return
+            }
 
-            val req = android.app.DownloadManager.Request(android.net.Uri.parse(url))
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O &&
+                !context.packageManager.canRequestPackageInstalls()
+            ) {
+                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    android.widget.Toast.makeText(
+                        context,
+                        "Permite instalar apps de Cineflix en Ajustes",
+                        android.widget.Toast.LENGTH_LONG
+                    ).show()
+                    val permIntent = Intent(
+                        android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        android.net.Uri.parse("package:${context.packageName}")
+                    ).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+                    runCatching { context.startActivity(permIntent) }
+                }
+                return
+            }
+
+            // Clean any previous update APK in both public and app-scoped Downloads
+            runCatching {
+                val oldPub = java.io.File(
+                    android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS),
+                    "cineflix_update.apk"
+                )
+                if (oldPub.exists()) oldPub.delete()
+            }
+            val appExtDownloads = runCatching {
+                context.getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS)
+            }.getOrNull()
+            appExtDownloads?.let { dir ->
+                val oldAppScoped = java.io.File(dir, "cineflix_update.apk")
+                if (oldAppScoped.exists()) oldAppScoped.delete()
+            }
+
+            val req = android.app.DownloadManager.Request(parsedUri)
             req.setTitle("Cineflix Update")
-            req.setDescription("Descargando nueva versiÃ³n...")
+            req.setDescription("Descargando nueva versión...")
             req.setNotificationVisibility(android.app.DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-            req.setDestinationInExternalPublicDir(android.os.Environment.DIRECTORY_DOWNLOADS, "cineflix_update.apk")
+            if (appExtDownloads != null) {
+                req.setDestinationInExternalFilesDir(context, android.os.Environment.DIRECTORY_DOWNLOADS, "cineflix_update.apk")
+            } else {
+                req.setDestinationInExternalPublicDir(android.os.Environment.DIRECTORY_DOWNLOADS, "cineflix_update.apk")
+            }
             
             val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as android.app.DownloadManager
             val downloadId = dm.enqueue(req)
             
             val appCtx = context.applicationContext
+            activeUpdateReceiver?.let { prev ->
+                runCatching { appCtx.unregisterReceiver(prev) }
+                activeUpdateReceiver = null
+            }
             val receiver = object : android.content.BroadcastReceiver() {
                 override fun onReceive(ctx: Context, intent: Intent) {
                     val id = intent.getLongExtra(android.app.DownloadManager.EXTRA_DOWNLOAD_ID, -1)
                     if (id == downloadId) {
                         try {
                             val apkUri = dm.getUriForDownloadedFile(downloadId)
-                            val installIntent = Intent(Intent.ACTION_VIEW).apply {
-                                setDataAndType(apkUri, "application/vnd.android.package-archive")
-                                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION
+                            if (apkUri != null) {
+                                val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                                    setDataAndType(apkUri, "application/vnd.android.package-archive")
+                                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION
+                                }
+                                ctx.startActivity(installIntent)
                             }
-                            ctx.startActivity(installIntent)
                         } catch (e: Exception) {
-                            e.printStackTrace()
+                            Log.e("AndroidBridge", "APK install error: ${e.message}", e)
                         }
+                        if (activeUpdateReceiver === this) activeUpdateReceiver = null
                         runCatching { appCtx.unregisterReceiver(this) }
                     }
                 }
             }
+            activeUpdateReceiver = receiver
             if (android.os.Build.VERSION.SDK_INT >= 33) {
                 appCtx.registerReceiver(receiver, android.content.IntentFilter(android.app.DownloadManager.ACTION_DOWNLOAD_COMPLETE), Context.RECEIVER_EXPORTED)
             } else {
                 appCtx.registerReceiver(receiver, android.content.IntentFilter(android.app.DownloadManager.ACTION_DOWNLOAD_COMPLETE))
             }
         } catch (e: Exception) {
-            e.printStackTrace()
+            Log.e("AndroidBridge", "downloadAndInstallUpdate error: ${e.message}", e)
         }
     }
 
@@ -973,9 +1151,9 @@ class AndroidBridge(
                 put("fileName", v.fileName)
                 put("fileSize", v.fileSize)
                 put("mimeType", v.mimeType)
-                put("duration", 0)          // not cached in VideoInfo, ExoPlayer reads from file
-                put("width",    0)
-                put("height",   0)
+                put("duration", v.durationSec)
+                put("width",    v.width)
+                put("height",   v.height)
                 put("date",     v.date)
                 put("caption",  v.caption)
                 put("chatId",   chatId.toString())
@@ -1013,7 +1191,7 @@ class AndroidBridge(
     @JavascriptInterface
     fun getStorageReportJson(): String {
         return try {
-            val dataDir = context.applicationContext.dataDir ?: context.filesDir.parentFile ?: context.filesDir
+            val dataDir = com.cineflix.android.util.StorageAndRamHygiene.resolveAppDataDir(context)
             com.cineflix.android.util.StorageAndRamHygiene.measureAppStorageBytes(dataDir, context.cacheDir).toJsonString()
         } catch (e: Throwable) {
             "{}"
@@ -1022,12 +1200,16 @@ class AndroidBridge(
 
     @JavascriptInterface
     fun performDeepCacheCleanup(): String {
-        val dataDir = context.applicationContext.dataDir ?: context.filesDir.parentFile ?: context.filesDir
+        val appCtx = context.applicationContext
+        val dataDir = com.cineflix.android.util.StorageAndRamHygiene.resolveAppDataDir(appCtx)
+        val extDownloadsDir = runCatching {
+            context.getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS)
+        }.getOrNull()
         val before = com.cineflix.android.util.StorageAndRamHygiene.measureAppStorageBytes(dataDir, context.cacheDir)
         context.getSharedPreferences("CineflixPrefs", Context.MODE_PRIVATE)
             .edit()
             .putBoolean(com.cineflix.android.util.StorageAndRamHygiene.PREF_PENDING_PRE_WEBVIEW_PURGE, true)
-            .apply()
+            .commit()
         runOnUiThread {
             try {
                 webView.clearCache(true)
@@ -1040,16 +1222,18 @@ class AndroidBridge(
         scope.launch {
             try {
                 com.cineflix.android.util.StorageAndRamHygiene.cleanTdlibDatabaseBloat(context.filesDir)
-                if (!com.cineflix.android.ui.player.cast.CastSessionCoordinator.isCastingActive &&
+                val isIdleForFullPurge = !com.cineflix.android.ui.player.cast.CastSessionCoordinator.isCastingActive &&
                     !PlayerActivity.isPlaybackOrLaunchActive() &&
                     !isCineScreenActive()
-                ) {
+                if (isIdleForFullPurge) {
                     engine.purgeAllStreamingCaches()
                 }
                 com.cineflix.android.util.StorageAndRamHygiene.cleanEphemeralCacheArtifacts(
                     cacheDir = context.cacheDir,
                     maxCrashReportAgeMs = 0L,
-                    maxOtaApkAgeMs = 0L
+                    maxOtaApkAgeMs = 0L,
+                    externalDownloadsDir = extDownloadsDir,
+                    externalCacheDir = runCatching { context.externalCacheDir }.getOrNull()
                 )
                 com.cineflix.android.util.StorageAndRamHygiene.enforceWebViewCacheQuota(
                     dataDir = dataDir,
@@ -1057,16 +1241,36 @@ class AndroidBridge(
                     maxCacheBytes = 0L,
                     isWebViewActive = true
                 )
-                delay(450L)
+                delay(650L)
+                runCatching { android.webkit.CookieManager.getInstance().flush() }
                 val after = com.cineflix.android.util.StorageAndRamHygiene.measureAppStorageBytes(dataDir, context.cacheDir)
-                val freedMb = ((before.totalBytes - after.totalBytes).coerceAtLeast(0L)) / (1024.0 * 1024.0)
+                val freedNowMb = ((before.totalBytes - after.totalBytes).coerceAtLeast(0L)) / (1024.0 * 1024.0)
+                val isTv = com.cineflix.android.util.StorageAndRamHygiene.isTelevision(appCtx)
+                val webViewQuota = if (isTv) {
+                    com.cineflix.android.util.StorageAndRamHygiene.DEFAULT_TV_WEBVIEW_CACHE_CAP_BYTES
+                } else {
+                    com.cineflix.android.util.StorageAndRamHygiene.DEFAULT_MOBILE_WEBVIEW_CACHE_CAP_BYTES
+                }
                 runOnUiThread {
-                    val msg = if (freedMb >= 0.5) {
-                        String.format(java.util.Locale.US, "🧹 Limpieza completada: %.1f MB liberados (sesión intacta)", freedMb)
-                    } else {
-                        "🧹 La app ya está limpia y optimizada (${String.format(java.util.Locale.US, "%.1f", after.totalBytes / (1024.0 * 1024.0))} MB en uso)"
+                    runCatching { System.gc() }
+                    val msg = when {
+                        freedNowMb >= 0.5 -> String.format(
+                            java.util.Locale.US,
+                            "🧹 Limpieza completada: %.1f MB liberados (sesión intacta)",
+                            freedNowMb
+                        )
+                        after.webViewDisposableCacheBytes > webViewQuota -> String.format(
+                            java.util.Locale.US,
+                            "🧹 Caché temporal limpiada (%.1f MB de compilado interno se renovará al reiniciar)",
+                            after.webViewDisposableCacheBytes / (1024.0 * 1024.0)
+                        )
+                        else -> String.format(
+                            java.util.Locale.US,
+                            "🧹 La app ya está limpia y optimizada (%.1f MB en uso)",
+                            after.totalBytes / (1024.0 * 1024.0)
+                        )
                     }
-                    android.widget.Toast.makeText(context.applicationContext, msg, android.widget.Toast.LENGTH_LONG).show()
+                    android.widget.Toast.makeText(appCtx, msg, android.widget.Toast.LENGTH_LONG).show()
                 }
             } catch (e: Throwable) {
                 Log.w(TAG, "performDeepCacheCleanup error: ${e.message}")
@@ -1151,17 +1355,18 @@ class AndroidBridge(
 
     fun cleanup() {
         stopCineScreenStream()
+        activeUpdateReceiver?.let { r ->
+            runCatching { context.applicationContext.unregisterReceiver(r) }
+            activeUpdateReceiver = null
+        }
         launcher = null
         lastBotResponse = null
         pendingPlaybackMetaJson = null
-        if (GramJSStreamManager.webView === webView) {
-            GramJSStreamManager.webView = null
-        }
-        GramJSStreamManager.activeRequests.clear()
+        pendingAlternativesJson = null
         scope.cancel()
     }
 
-    // --- GramJS Bridge (Phase 1 & 2) ---
+    // --- Legacy GramJS capability flag (always false; native TDLib streaming is used) ---
     @JavascriptInterface
     fun supportsGramJSStreaming(): Boolean = false
 
@@ -1177,67 +1382,6 @@ class AndroidBridge(
             .edit()
             .putString("tg_session", session)
             .apply()
-    }
-
-    @JavascriptInterface
-    fun setPlaybackSession(playbackId: String) {
-        android.util.Log.i("AndroidBridge", "⚡ setPlaybackSession: $playbackId")
-        GramJSStreamManager.currentPlaybackId = playbackId
-    }
-
-    @JavascriptInterface
-    fun startGramJSStream(
-        fileSize: String,
-        mimeType: String,
-        title: String,
-        phone: String,
-        contentId: String,
-        season: String,
-        episode: String,
-        creditsStart: String,
-        introStart: String,
-        introEnd: String,
-        introDbCreditsMs: String
-    ) {
-        android.util.Log.i("AndroidBridge", "🚀 startGramJSStream: playbackId=${GramJSStreamManager.currentPlaybackId}, size=$fileSize, title=$title")
-        val intent = Intent(context, PlayerActivity::class.java).apply {
-            putExtra("EXTRA_PLAYBACK_ID", GramJSStreamManager.currentPlaybackId)
-            putExtra(PlayerActivity.EXTRA_FILE_SIZE, fileSize.toLongOrNull() ?: 0L)
-            putExtra(PlayerActivity.EXTRA_MIME_TYPE, mimeType.ifEmpty { "video/mp4" })
-            putExtra(PlayerActivity.EXTRA_TITLE, title)
-            putExtra(PlayerActivity.EXTRA_PHONE, phone)
-            putExtra(PlayerActivity.EXTRA_CONTENT_ID, contentId)
-            putExtra(PlayerActivity.EXTRA_SEASON, season)
-            putExtra(PlayerActivity.EXTRA_EPISODE, episode)
-            putExtra(PlayerActivity.EXTRA_CREDITS_START, creditsStart)
-            putExtra(PlayerActivity.EXTRA_INTRO_START_MS, introStart)
-            putExtra(PlayerActivity.EXTRA_INTRO_END_MS, introEnd)
-            putExtra(PlayerActivity.EXTRA_INTRODB_CREDITS_MS, introDbCreditsMs)
-            applyPendingPlaybackMetaToIntent(this)
-        }
-        launchOrRouteToPlayer(intent)
-    }
-
-    @JavascriptInterface
-    fun deliverChunkBase64(requestId: String, base64Data: String) {
-        val request = GramJSStreamManager.activeRequests.remove(requestId) ?: return
-        
-        try {
-            if (base64Data.isEmpty()) {
-                request.deferred.complete(Result.success(ByteArray(0)))
-                return
-            }
-            val bytes = android.util.Base64.decode(base64Data, android.util.Base64.DEFAULT)
-            request.deferred.complete(Result.success(bytes))
-        } catch (e: Exception) {
-            request.deferred.complete(Result.failure(Exception("Base64 Decode Error: " + e.message)))
-        }
-    }
-
-    @JavascriptInterface
-    fun deliverChunkError(requestId: String, error: String) {
-        val request = GramJSStreamManager.activeRequests.remove(requestId) ?: return
-        request.deferred.complete(Result.failure(Exception(error)))
     }
 
     // --- Audio Output Mode (Stereo PCM vs 5.1 Passthrough) ---
@@ -1258,13 +1402,16 @@ class AndroidBridge(
     // --- Enviar Log al Bot de Telegram ---
     @JavascriptInterface
     fun sendLogToBot(reason: String) {
-        android.widget.Toast.makeText(context, "Enviando log de diagnóstico al bot...", android.widget.Toast.LENGTH_SHORT).show()
+        val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+        mainHandler.post {
+            android.widget.Toast.makeText(context, "Enviando log de diagnóstico al bot...", android.widget.Toast.LENGTH_SHORT).show()
+        }
         com.cineflix.android.util.ErrorLogCollector.sendReportToBot(
             context = context.applicationContext,
             reason = reason.ifEmpty { "Reporte enviado desde la interfaz web" },
             extraInfo = mapOf("source" to "WebView/Frontend")
         ) { success, _ ->
-            android.os.Handler(android.os.Looper.getMainLooper()).post {
+            mainHandler.post {
                 if (success) {
                     android.widget.Toast.makeText(context, "Log enviado con éxito a @videoclubpacobot", android.widget.Toast.LENGTH_LONG).show()
                 } else {
@@ -1287,23 +1434,6 @@ class AndroidBridge(
             .putString("user_phone", phone)
             .apply()
     }
-}
-
-data class PendingGramJSRequest(
-    val generation: Int,
-    val virtualOffset: Long,
-    val deferred: kotlinx.coroutines.CompletableDeferred<Result<ByteArray>>
-)
-
-@SuppressLint("StaticFieldLeak")
-object GramJSStreamManager {
-    @Volatile
-    var webView: WebView? = null
-    
-    val activeRequests = java.util.concurrent.ConcurrentHashMap<String, PendingGramJSRequest>()
-    
-    @Volatile
-    var currentPlaybackId: String = ""
 }
 
 

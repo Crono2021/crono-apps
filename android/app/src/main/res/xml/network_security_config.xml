@@ -1,7 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
-    <!-- Allow cleartext HTTP to localhost streaming proxy and local LAN Smart TVs (DLNA / UPnP SOAP & XML) -->
-    <base-config cleartextTrafficPermitted="true" />
+    <!-- Allow cleartext HTTP to localhost streaming proxy and local LAN Smart TVs (DLNA / UPnP SOAP & XML)
+         and explicitly trust Let's Encrypt ISRG Root X1 & X2 for older Fire OS 6 / Android 7.x devices. -->
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+            <certificates src="@raw/isrg_root_x1" />
+            <certificates src="@raw/isrg_root_x2" />
+        </trust-anchors>
+    </base-config>
     <domain-config cleartextTrafficPermitted="true">
         <domain includeSubdomains="false">127.0.0.1</domain>
         <domain includeSubdomains="false">localhost</domain>

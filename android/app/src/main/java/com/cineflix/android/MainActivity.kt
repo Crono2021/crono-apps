@@ -21,17 +21,26 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import com.cineflix.android.ui.player.PlayerActivity
 import com.cineflix.android.ui.player.cast.CastSessionCoordinator
+import android.net.http.SslError
+import android.os.Build
 import android.webkit.ConsoleMessage
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.Button
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.RequiresApi
 import androidx.webkit.WebViewAssetLoader
 import androidx.lifecycle.lifecycleScope
+import com.cineflix.android.util.LegacyTlsSupport
 import com.cineflix.android.util.StorageAndRamHygiene
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -48,7 +57,14 @@ class MainActivity : ComponentActivity() {
     private lateinit var tvMiniCastTitle: TextView
     private lateinit var tvMiniCastSubtitle: TextView
     private lateinit var btnMiniCastPlayPause: ImageButton
+    private lateinit var errorOverlay: LinearLayout
+    private lateinit var tvErrorTitle: TextView
+    private lateinit var tvErrorDetail: TextView
+    private lateinit var tvErrorDiag: TextView
+    private lateinit var btnErrorRetry: Button
     private var wasMiniBarVisible = false
+    @Volatile private var hasMainFrameLoadError = false
+    @Volatile private var webViewRenderProcessCrashed = false
     @Volatile private var shouldClearWebViewMemoryCacheOnLoad = false
     @Volatile private var headlessLiveTvPumpDeadlineElapsedMs = 0L
     private val mainIdleHandler = Handler(Looper.getMainLooper())
@@ -62,7 +78,9 @@ class MainActivity : ComponentActivity() {
         ) {
             runCatching {
                 webView.onPause()
-                webView.clearCache(false)
+                if (!PlayerActivity.isPlaybackOrLaunchActive()) {
+                    webView.clearCache(false)
+                }
             }
         }
     }
@@ -79,9 +97,12 @@ class MainActivity : ComponentActivity() {
                 "(function(){ return (typeof window.__cfPumpLiveTvTunePoll === 'function') ? window.__cfPumpLiveTvTunePoll() : 'IDLE'; })()"
             ) { rawRes ->
                 val status = rawRes?.trim()?.removeSurrounding("\"") ?: "IDLE"
-                if (status == "RUNNING" || status == "TUNING" || status == "PRELOADING") {
+                if (status == "RUNNING" || status == "TUNING" || status == "PRELOADING" ||
+                    PlayerActivity.isWaitingForHeadlessLiveTvTransition()
+                ) {
                     if (android.os.SystemClock.elapsedRealtime() < headlessLiveTvPumpDeadlineElapsedMs) {
-                        mainIdleHandler.postDelayed(self, 160L)
+                        val nextDelayMs = if (status == "IDLE") 220L else 160L
+                        mainIdleHandler.postDelayed(self, nextDelayMs)
                     } else {
                         headlessLiveTvPumpDeadlineElapsedMs = 0L
                         scheduleRePauseIfStopped(900L)
@@ -108,6 +129,9 @@ class MainActivity : ComponentActivity() {
                 }
             }
             bridge.stopCineScreenStream()
+            if (::engine.isInitialized) {
+                engine.onAppBackgrounded()
+            }
             performIdleBackgroundHygiene()
         }
     }
@@ -198,7 +222,8 @@ class MainActivity : ComponentActivity() {
         fun scheduleRePauseWebViewAfterHeadlessLaunch() {
             val act = mainActivityRef?.get() ?: return
             act.runOnUiThread {
-                act.scheduleRePauseIfStopped(800L)
+                act.stopHeadlessLiveTvPollPump()
+                act.scheduleRePauseIfStopped(900L)
             }
         }
 
@@ -478,6 +503,7 @@ class MainActivity : ComponentActivity() {
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        StorageAndRamHygiene.init(applicationContext)
 
         // Detect if running on Android TV or non-touchscreen AOSP HDMI TV box
         isAndroidTV = StorageAndRamHygiene.isTelevision(this)
@@ -485,12 +511,20 @@ class MainActivity : ComponentActivity() {
 
         engine = TelegramEngine.getInstance(this)
 
-        val appDataDir = applicationContext.dataDir ?: filesDir.parentFile ?: filesDir
+        val appDataDir = StorageAndRamHygiene.resolveAppDataDir(this)
         val prefs = getSharedPreferences("CineflixPrefs", Context.MODE_PRIVATE)
+        val webViewQuota = if (isAndroidTV) {
+            StorageAndRamHygiene.DEFAULT_TV_WEBVIEW_CACHE_CAP_BYTES
+        } else {
+            StorageAndRamHygiene.DEFAULT_MOBILE_WEBVIEW_CACHE_CAP_BYTES
+        }
+        val pendingPurgeFlag = prefs.getBoolean(StorageAndRamHygiene.PREF_PENDING_PRE_WEBVIEW_PURGE, false)
         if (!StorageAndRamHygiene.isWebViewInitializedInProcess() &&
-            prefs.getBoolean(StorageAndRamHygiene.PREF_PENDING_PRE_WEBVIEW_PURGE, false)
+            (pendingPurgeFlag || StorageAndRamHygiene.shouldStagePreWebViewPurge(appDataDir, cacheDir, webViewQuota))
         ) {
-            prefs.edit().putBoolean(StorageAndRamHygiene.PREF_PENDING_PRE_WEBVIEW_PURGE, false).apply()
+            if (pendingPurgeFlag) {
+                prefs.edit().putBoolean(StorageAndRamHygiene.PREF_PENDING_PRE_WEBVIEW_PURGE, false).apply()
+            }
             StorageAndRamHygiene.stageWebViewCachesForAsyncDeletion(appDataDir, cacheDir)
         }
 
@@ -502,21 +536,26 @@ class MainActivity : ComponentActivity() {
         mainActivityRef = java.lang.ref.WeakReference(this)
 
         // Proactive disk hygiene on startup (off-main-thread, SimpleCache-safe):
+        val appExternalDownloadsDir = runCatching {
+            getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS)
+        }.getOrNull()
         lifecycleScope.launch(Dispatchers.IO) {
             try {
-                StorageAndRamHygiene.cleanStagedWebViewTrash(cacheDir, appDataDir)
-                StorageAndRamHygiene.cleanEphemeralCacheArtifacts(cacheDir)
-                val webViewQuota = if (isAndroidTV) {
-                    StorageAndRamHygiene.DEFAULT_TV_WEBVIEW_CACHE_CAP_BYTES
-                } else {
-                    StorageAndRamHygiene.DEFAULT_MOBILE_WEBVIEW_CACHE_CAP_BYTES
-                }
-                val (overQuota, _) = StorageAndRamHygiene.enforceWebViewCacheQuota(
+                val freedTrash = StorageAndRamHygiene.cleanStagedWebViewTrash(cacheDir, appDataDir)
+                val freedArtifacts = StorageAndRamHygiene.cleanEphemeralCacheArtifacts(
+                    cacheDir = cacheDir,
+                    externalDownloadsDir = appExternalDownloadsDir,
+                    externalCacheDir = runCatching { externalCacheDir }.getOrNull()
+                )
+                val (overQuota, freedDetached) = StorageAndRamHygiene.enforceWebViewCacheQuota(
                     dataDir = appDataDir,
                     cacheDir = cacheDir,
                     maxCacheBytes = webViewQuota,
                     isWebViewActive = true
                 )
+                if (freedTrash + freedArtifacts + freedDetached > 0L) {
+                    engine.refreshDynamicVideoCacheBudget()
+                }
                 if (overQuota) {
                     shouldClearWebViewMemoryCacheOnLoad = true
                     withContext(Dispatchers.Main) {
@@ -546,13 +585,14 @@ class MainActivity : ComponentActivity() {
                 allowContentAccess = true
                 databaseEnabled = true
                 mediaPlaybackRequiresUserGesture = false
+                mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                 setSupportZoom(false)
                 builtInZoomControls = false
                 displayZoomControls = false
                 @Suppress("DEPRECATION")
-                allowFileAccessFromFileURLs = true
+                allowFileAccessFromFileURLs = false
                 @Suppress("DEPRECATION")
-                allowUniversalAccessFromFileURLs = true
+                allowUniversalAccessFromFileURLs = false
             }
 
             // Instantiate AndroidBridge ONCE (avoids leaked CoroutineScope + duplicate authState collectors)
@@ -565,54 +605,177 @@ class MainActivity : ComponentActivity() {
                 .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(this@MainActivity))
                 .build()
 
+            fun isAllowedInAppOrigin(uri: android.net.Uri?): Boolean {
+                if (uri == null) return false
+                val scheme = uri.scheme?.lowercase(java.util.Locale.US).orEmpty()
+                if (scheme == "about" || scheme == "blob" || scheme == "data") return true
+                val host = uri.host?.lowercase(java.util.Locale.US).orEmpty()
+                return (scheme == "https" && (host == "cineflixapp.duckdns.org" || host == "appassets.androidplatform.net")) ||
+                    ((scheme == "http" || scheme == "https") && (host == "127.0.0.1" || host == "localhost"))
+            }
+
             webViewClient = object : WebViewClient() {
+                @RequiresApi(Build.VERSION_CODES.N)
+                override fun shouldOverrideUrlLoading(
+                    view: WebView,
+                    request: WebResourceRequest
+                ): Boolean {
+                    val uri = request.url
+                    val targetUrl = uri?.toString().orEmpty()
+                    if (targetUrl.startsWith("tg://", ignoreCase = true)) {
+                        if (::bridge.isInitialized) bridge.openExternalUrl(targetUrl)
+                        return true
+                    }
+                    if (request.isForMainFrame && !isAllowedInAppOrigin(uri)) {
+                        if (::bridge.isInitialized && (targetUrl.startsWith("http://", true) || targetUrl.startsWith("https://", true))) {
+                            bridge.openExternalUrl(targetUrl)
+                        }
+                        return true
+                    }
+                    return false
+                }
+
+                @Suppress("DEPRECATION")
+                override fun shouldOverrideUrlLoading(view: WebView, url: String?): Boolean {
+                    val targetUrl = url.orEmpty()
+                    if (targetUrl.startsWith("tg://", ignoreCase = true)) {
+                        if (::bridge.isInitialized) bridge.openExternalUrl(targetUrl)
+                        return true
+                    }
+                    val uri = runCatching { android.net.Uri.parse(targetUrl) }.getOrNull()
+                    if (!isAllowedInAppOrigin(uri)) {
+                        if (::bridge.isInitialized && (targetUrl.startsWith("http://", true) || targetUrl.startsWith("https://", true))) {
+                            bridge.openExternalUrl(targetUrl)
+                        }
+                        return true
+                    }
+                    return false
+                }
+
                 override fun shouldInterceptRequest(
                     view: WebView,
                     request: WebResourceRequest
                 ): WebResourceResponse? {
-                    val path = request.url.path ?: ""
-                    val cineflixOrigin = request.url.scheme == "https" &&
-                        request.url.host == "cineflixapp.duckdns.org"
-                    if (cineflixOrigin && path.startsWith("/assets/index-") &&
-                        (path.endsWith(".js") || path.endsWith(".css"))) {
-                        try {
-                            val assetFiles = assets.list("www/assets") ?: emptyArray()
-                            val requestedJs = path.substringAfterLast('/')
-                            val localJs = assetFiles.firstOrNull { it == requestedJs }
-                            if (localJs != null) {
-                                android.util.Log.i("CineflixMain", "⚡ Intercepted $path -> serving local APK asset www/assets/$localJs")
-                                val stream = assets.open("www/assets/$localJs")
-                                val mime = if (path.endsWith(".css")) "text/css" else "application/javascript"
-                                return WebResourceResponse(mime, "UTF-8", stream)
-                            }
-                        } catch (e: Throwable) {
-                            android.util.Log.e("CineflixMain", "Failed to intercept JS asset: ${e.message}")
-                        }
-                    }
-                    if (cineflixOrigin && path == "/lab-assets/enhancements-es5.js") {
-                        val ver = request.url.getQueryParameter("v").orEmpty()
-                        if (ver.isEmpty() ||
-                            ver == "tizen24_v5_master34" ||
-                            ver == "tizen24_v5_master35" ||
-                            ver == "tizen24_v5_master36" ||
-                            ver == "tizen24_v5_master36_r2" ||
-                            ver == "tizen24_v5_master37" ||
-                            ver.startsWith("tizen24_v5_master38")
-                        ) {
-                            try {
-                                val stream = assets.open("www/lab-assets/enhancements-es5.js")
-                                android.util.Log.i("CineflixMain", "⚡ Intercepted $path?v=$ver -> serving local APK master38 enhancements-es5.js")
-                                return WebResourceResponse("application/javascript", "UTF-8", stream)
-                            } catch (e: Throwable) {
-                                android.util.Log.w("CineflixMain", "Local enhancements-es5.js fallback note: ${e.message}")
-                            }
-                        }
-                    }
                     return assetLoader.shouldInterceptRequest(request.url)
+                }
+
+                override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
+                    super.onPageStarted(view, url, favicon)
+                    if (url.startsWith("https://cineflixapp.duckdns.org")) {
+                        hasMainFrameLoadError = false
+                        hideWebLoadErrorOverlay()
+                    }
+                }
+
+                override fun onReceivedSslError(
+                    view: WebView,
+                    handler: SslErrorHandler,
+                    error: SslError
+                ) {
+                    val failingUrl = error.url.orEmpty()
+                    val mainFrame = isMainFrameUrl(failingUrl)
+                    android.util.Log.w(
+                        "CineflixMain",
+                        "WebView SSL error (${LegacyTlsSupport.describeSslPrimaryError(error.primaryError)}) url=$failingUrl mainFrame=$mainFrame"
+                    )
+                    lifecycleScope.launch(Dispatchers.IO) {
+                        val outcome = LegacyTlsSupport.verifyWebViewSslError(this@MainActivity, error)
+                        withContext(Dispatchers.Main) {
+                            if (isFinishing || isDestroyed) {
+                                runCatching { handler.cancel() }
+                                return@withContext
+                            }
+                            if (outcome.proceed) {
+                                android.util.Log.i("CineflixMain", "✅ Proceeding WebView SSL after ISRG Root X1/X2 verification: ${outcome.detail}")
+                                runCatching { handler.proceed() }
+                            } else {
+                                runCatching { handler.cancel() }
+                                if (mainFrame) {
+                                    hasMainFrameLoadError = true
+                                    val title = if (outcome.isClockError) {
+                                        "Fecha u hora desajustada en el dispositivo"
+                                    } else {
+                                        "No se pudo verificar el certificado HTTPS"
+                                    }
+                                    val msg = if (outcome.isClockError) {
+                                        "El certificado seguro de Cineflix fue rechazado porque el reloj del dispositivo parece estar mal configurado.\n\nVe a Ajustes → Preferencias → Zona horaria / Fecha y hora, comprueba que sea correcta y pulsa Reintentar."
+                                    } else {
+                                        "Este dispositivo no pudo validar la conexión segura con Cineflix.\n\nComprueba la fecha/hora del Fire Stick y tu conexión Wi-Fi (o prueba DNS 1.1.1.1 / 8.8.8.8)."
+                                    }
+                                    showWebLoadErrorOverlay(
+                                        title = title,
+                                        message = msg,
+                                        diagnostic = "SSL ${LegacyTlsSupport.describeSslPrimaryError(error.primaryError)} · ${outcome.detail}"
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                @Suppress("DEPRECATION")
+                override fun onReceivedError(
+                    view: WebView,
+                    errorCode: Int,
+                    description: String?,
+                    failingUrl: String?
+                ) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) return
+                    if (isMainFrameUrl(failingUrl)) {
+                        hasMainFrameLoadError = true
+                        android.util.Log.e("CineflixMain", "WebView legacy error ($errorCode): $description url=$failingUrl")
+                        showWebLoadErrorOverlay(
+                            title = "No se pudo conectar con Cineflix",
+                            message = "El dispositivo no ha podido cargar el catálogo de Cineflix.\n\nRevisa tu conexión Wi-Fi, la fecha y hora del Fire Stick, o si tu operadora/router bloquea duckdns.org (prueba DNS 1.1.1.1 / 8.8.8.8).",
+                            diagnostic = "ERR ($errorCode): ${description.orEmpty()} · ${failingUrl.orEmpty()}"
+                        )
+                    }
+                }
+
+                @RequiresApi(Build.VERSION_CODES.M)
+                override fun onReceivedError(
+                    view: WebView,
+                    request: WebResourceRequest,
+                    error: WebResourceError
+                ) {
+                    if (request.isForMainFrame) {
+                        hasMainFrameLoadError = true
+                        val code = error.errorCode
+                        val desc = error.description?.toString().orEmpty()
+                        val failingUrl = request.url?.toString().orEmpty()
+                        android.util.Log.e("CineflixMain", "WebView error ($code): $desc url=$failingUrl")
+                        showWebLoadErrorOverlay(
+                            title = "No se pudo conectar con Cineflix",
+                            message = "El dispositivo no ha podido cargar el catálogo de Cineflix.\n\nRevisa tu conexión Wi-Fi, la fecha y hora del Fire Stick, o si tu operadora/router bloquea duckdns.org (prueba DNS 1.1.1.1 / 8.8.8.8).",
+                            diagnostic = "ERR ($code): $desc · $failingUrl"
+                        )
+                    }
+                }
+
+                @RequiresApi(Build.VERSION_CODES.O)
+                override fun onRenderProcessGone(
+                    view: WebView,
+                    detail: RenderProcessGoneDetail
+                ): Boolean {
+                    android.util.Log.e(
+                        "CineflixMain",
+                        "WebView render process gone (didCrash=${detail.didCrash()})"
+                    )
+                    hasMainFrameLoadError = true
+                    webViewRenderProcessCrashed = true
+                    showWebLoadErrorOverlay(
+                        title = "El navegador interno se quedó sin memoria",
+                        message = "El WebView del dispositivo se reinició por falta de memoria. Pulsa Reintentar o Limpiar caché para volver a cargar Cineflix.",
+                        diagnostic = "RENDER_PROCESS_GONE (didCrash=${detail.didCrash()})"
+                    )
+                    return true
                 }
 
                 override fun onPageFinished(view: WebView, url: String) {
                     super.onPageFinished(view, url)
+                    if (!hasMainFrameLoadError && url.startsWith("https://cineflixapp.duckdns.org")) {
+                        hideWebLoadErrorOverlay()
+                    }
                     if (shouldClearWebViewMemoryCacheOnLoad) {
                         shouldClearWebViewMemoryCacheOnLoad = false
                         runCatching { view.clearCache(false) }
@@ -627,12 +790,18 @@ class MainActivity : ComponentActivity() {
                     } catch (e: Throwable) { 2L }
                     val devModelJs = org.json.JSONObject.quote(TelegramEngine.resolveDeviceModel(this@MainActivity))
                     val sysVerJs = org.json.JSONObject.quote(TelegramEngine.resolveSystemVersion())
+                    val devCapsJs = org.json.JSONObject.quote(
+                        if (::bridge.isInitialized) {
+                            runCatching { bridge.getDeviceCapabilitiesJson() }.getOrDefault("{}")
+                        } else "{}"
+                    )
                     view.evaluateJavascript(
                         "window._cineflixIsTV = $tvFlag; " +
                         "window.__appPlatform = '$platformStr'; " +
                         "window.__appVersion = $vCode; " +
                         "window.__cineflixDeviceModel = $devModelJs; " +
                         "window.__cineflixSystemVersion = $sysVerJs; " +
+                        "try { window.__cineflixDeviceCaps = JSON.parse($devCapsJs); } catch (_) {} " +
                         "document.documentElement.classList.toggle('android-tv', $tvFlag); " +
                         "if ($tvFlag && !$isAmazon && !window.__cfTvKeyBlurGuardBound) { " +
                         "  window.__cfTvKeyBlurGuardBound = true; " +
@@ -699,7 +868,7 @@ class MainActivity : ComponentActivity() {
                             if (!document.getElementById('card-spinner-injected-style')) {
                                 var s = document.createElement('style');
                                 s.id = 'card-spinner-injected-style';
-                                s.textContent = '.card-loading-overlay { position: absolute !important; inset: 0 !important; background: rgba(0,0,0,0.65) !important; display: flex !important; align-items: center !important; justify-content: center !important; z-index: 9999 !important; border-radius: inherit !important; pointer-events: none !important; opacity: 1 !important; visibility: visible !important; } .card-loading-overlay .spinner { width: 40px !important; height: 40px !important; border: 3.5px solid rgba(255, 255, 255, 0.25) !important; border-top-color: #ffffff !important; border-radius: 50% !important; animation: cardSpinAnim 0.8s linear infinite !important; margin: 0 !important; box-sizing: border-box !important; display: block !important; } @keyframes cardSpinAnim { to { transform: rotate(360deg); } } .row-cards { -webkit-overflow-scrolling: touch !important; }';
+                                s.textContent = '.card-loading-overlay { position: absolute !important; top: 0 !important; right: 0 !important; bottom: 0 !important; left: 0 !important; background: rgba(0,0,0,0.65) !important; display: flex !important; align-items: center !important; justify-content: center !important; z-index: 9999 !important; border-radius: inherit !important; pointer-events: none !important; opacity: 1 !important; visibility: visible !important; } .card-loading-overlay .spinner { width: 40px !important; height: 40px !important; border: 3.5px solid rgba(255, 255, 255, 0.25) !important; border-top-color: #ffffff !important; border-radius: 50% !important; animation: cardSpinAnim 0.8s linear infinite !important; margin: 0 !important; box-sizing: border-box !important; display: block !important; } @keyframes cardSpinAnim { to { transform: rotate(360deg); } } .row-cards { -webkit-overflow-scrolling: touch !important; }';
                                 document.head.appendChild(s);
                             }
 
@@ -1215,9 +1384,8 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            val cacheBuster = System.currentTimeMillis()
-            loadUrl("https://cineflixapp.duckdns.org/?v=$cacheBuster")
-            android.util.Log.d("CineflixMain", "WebView loading remote catalog URL with cache-buster")
+            loadUrl("https://cineflixapp.duckdns.org/")
+            android.util.Log.d("CineflixMain", "WebView loading remote catalog URL (stable origin URL, HTTP no-cache)")
         }
 
         // Fix white flash on startup
@@ -1228,6 +1396,14 @@ class MainActivity : ComponentActivity() {
         }
         rootContainer.addView(
             webView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+        errorOverlay = createWebLoadErrorOverlayView()
+        rootContainer.addView(
+            errorOverlay,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
@@ -1346,6 +1522,9 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (::errorOverlay.isInitialized && errorOverlay.visibility == View.VISIBLE) {
+            return super.dispatchKeyEvent(event)
+        }
         if (!isAndroidTV && event.action == KeyEvent.ACTION_DOWN) {
             val isRemoteDpad = when (event.keyCode) {
                 KeyEvent.KEYCODE_DPAD_UP,
@@ -1428,6 +1607,9 @@ class MainActivity : ComponentActivity() {
             }
         } else if (!PlayerActivity.isPlaybackOrLaunchActive() && !CastSessionCoordinator.isCastingActive) {
             // Android TV Home button / app backgrounded with no active video: empty streaming & ephemeral caches
+            if (::engine.isInitialized) {
+                engine.onAppBackgrounded()
+            }
             performIdleBackgroundHygiene()
         }
     }
@@ -1438,8 +1620,15 @@ class MainActivity : ComponentActivity() {
         mainActivityRef = java.lang.ref.WeakReference(this)
         mainIdleHandler.removeCallbacks(headlessTuneRePauseRunnable)
         mainIdleHandler.removeCallbacks(cineScreenBackgroundReleaseRunnable)
+        if (::engine.isInitialized) {
+            engine.onAppForegrounded()
+        }
         webView.onResume()
         CastSessionCoordinator.addStateObserver(castStateObserver)
+        // Re-emit latest TDLib auth state on resume (instant login transition after 1-tap Telegram confirmation)
+        if (::bridge.isInitialized) {
+            bridge.requestAuthState()
+        }
 
         if (isAndroidTV) {
             webView.isFocusable = true
@@ -1479,7 +1668,7 @@ class MainActivity : ComponentActivity() {
         pendingInProcessNextEpisode = null
         pendingNextEpisodeArgs = null
         nextEpReq?.let { args ->
-            val contentId = args.first
+            val contentIdJs = org.json.JSONObject.quote(args.first)
             val season = args.second
             val episode = args.third
             android.util.Log.i("CineflixMain", "Setting up JS polling for next episode: S${season}E${episode}")
@@ -1549,13 +1738,13 @@ class MainActivity : ComponentActivity() {
                                     }
                                     
                                     window.currentWatchContext = {
-                                        content_id: '$contentId',
+                                        content_id: $contentIdJs,
                                         season: $season,
                                         episode: nextE
                                     };
                                     
                                     console.log('[NativeBridge] Fallback Executing pending next episode from Android S$season E' + nextE);
-                                    window.playNextEpisodeFromNative('$contentId', $season, $episode);
+                                    window.playNextEpisodeFromNative($contentIdJs, $season, $episode);
                                 } catch (e) {
                                     console.error('[NativeBridge] JS Crash:', e.message);
                                 }
@@ -1664,7 +1853,7 @@ class MainActivity : ComponentActivity() {
     private fun performIdleBackgroundHygiene() {
         val appCtx = applicationContext
         val appCacheDir = appCtx.cacheDir
-        val dataDir = appCtx.dataDir ?: appCtx.filesDir.parentFile ?: appCtx.filesDir
+        val dataDir = StorageAndRamHygiene.resolveAppDataDir(appCtx)
         val tvMode = isAndroidTV
         val eng = if (::engine.isInitialized) engine else null
 
@@ -1676,7 +1865,13 @@ class MainActivity : ComponentActivity() {
                 ) {
                     eng?.purgeAllStreamingCaches()
                 }
-                StorageAndRamHygiene.cleanEphemeralCacheArtifacts(appCacheDir)
+                StorageAndRamHygiene.cleanEphemeralCacheArtifacts(
+                    cacheDir = appCacheDir,
+                    externalDownloadsDir = runCatching {
+                        appCtx.getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS)
+                    }.getOrNull(),
+                    externalCacheDir = runCatching { appCtx.externalCacheDir }.getOrNull()
+                )
                 val webViewQuota = if (tvMode) {
                     StorageAndRamHygiene.DEFAULT_TV_WEBVIEW_CACHE_CAP_BYTES
                 } else {
@@ -1726,7 +1921,7 @@ class MainActivity : ComponentActivity() {
         if (mainActivityRef?.get() === this) {
             mainActivityRef = null
         }
-        if (webViewInstance === webView) {
+        if (::webView.isInitialized && webViewInstance === webView) {
             webViewInstance = null
         }
         if (::bridge.isInitialized) {
@@ -1914,6 +2109,195 @@ class MainActivity : ComponentActivity() {
             btnMiniCastPlayPause.setImageResource(
                 if (snapshot.isPlaying) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play
             )
+        }
+    }
+
+    private fun isMainFrameUrl(url: String?): Boolean {
+        if (url.isNullOrBlank()) return true
+        val parsed = runCatching { android.net.Uri.parse(url) }.getOrNull() ?: return true
+        val host = parsed.host?.lowercase(java.util.Locale.US).orEmpty()
+        if (host != "cineflixapp.duckdns.org") return false
+        val path = parsed.path.orEmpty()
+        if (path.isEmpty() || path == "/" || path.endsWith(".html", ignoreCase = true)) return true
+        return !path.startsWith("/lab-assets/") && !path.startsWith("/assets/") && !path.startsWith("/api/")
+    }
+
+    private fun createWebLoadErrorOverlayView(): LinearLayout {
+        val overlay = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(Color.parseColor("#0A0A12"))
+            setPadding(dpToPx(32), dpToPx(24), dpToPx(32), dpToPx(24))
+            visibility = View.GONE
+            isClickable = true
+            isFocusable = false
+        }
+
+        val cardBg = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dpToPx(18).toFloat()
+            setColor(Color.parseColor("#141422"))
+            setStroke(dpToPx(1), Color.parseColor("#4C1D95"))
+        }
+
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            background = cardBg
+            setPadding(dpToPx(26), dpToPx(24), dpToPx(26), dpToPx(24))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val badge = TextView(this).apply {
+            text = "CINEFLIX"
+            setTextColor(Color.parseColor("#A78BFA"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTypeface(typeface, Typeface.BOLD)
+            letterSpacing = 0.18f
+            gravity = Gravity.CENTER
+        }
+        card.addView(badge)
+
+        tvErrorTitle = TextView(this).apply {
+            text = "No se pudo conectar con Cineflix"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
+            setTypeface(typeface, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setPadding(0, dpToPx(10), 0, dpToPx(10))
+        }
+        card.addView(tvErrorTitle)
+
+        tvErrorDetail = TextView(this).apply {
+            text = "Comprueba tu conexión a Internet y pulsa Reintentar."
+            setTextColor(Color.parseColor("#CBD5E1"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            gravity = Gravity.CENTER
+            setPadding(0, 0, 0, dpToPx(14))
+        }
+        card.addView(tvErrorDetail)
+
+        tvErrorDiag = TextView(this).apply {
+            text = ""
+            setTextColor(Color.parseColor("#FBBF24"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = Typeface.MONOSPACE
+            gravity = Gravity.CENTER
+            setPadding(dpToPx(10), dpToPx(8), dpToPx(10), dpToPx(8))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dpToPx(10).toFloat()
+                setColor(Color.parseColor("#1E1B2E"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dpToPx(18)
+            }
+        }
+        card.addView(tvErrorDiag)
+
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+
+        fun makeActionBtn(label: String, fillColor: Int, strokeFocused: Int, onClick: () -> Unit): Button {
+            val states = android.graphics.drawable.StateListDrawable().apply {
+                addState(
+                    intArrayOf(android.R.attr.state_focused),
+                    GradientDrawable().apply {
+                        shape = GradientDrawable.RECTANGLE
+                        cornerRadius = dpToPx(12).toFloat()
+                        setColor(fillColor)
+                        setStroke(dpToPx(3), strokeFocused)
+                    }
+                )
+                addState(
+                    intArrayOf(),
+                    GradientDrawable().apply {
+                        shape = GradientDrawable.RECTANGLE
+                        cornerRadius = dpToPx(12).toFloat()
+                        setColor(fillColor)
+                        setStroke(dpToPx(1), Color.parseColor("#33FFFFFF"))
+                    }
+                )
+            }
+            return Button(this).apply {
+                text = label
+                isAllCaps = false
+                setTextColor(Color.WHITE)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+                setTypeface(typeface, Typeface.BOLD)
+                background = states
+                setPadding(dpToPx(20), dpToPx(12), dpToPx(20), dpToPx(12))
+                isFocusable = true
+                isFocusableInTouchMode = true
+                setOnClickListener { onClick() }
+            }
+        }
+
+        btnErrorRetry = makeActionBtn("🔄 Reintentar", Color.parseColor("#7C3AED"), Color.WHITE) {
+            if (webViewRenderProcessCrashed) {
+                recreate()
+            } else {
+                hasMainFrameLoadError = false
+                hideWebLoadErrorOverlay()
+                runCatching { webView.stopLoading() }
+                webView.loadUrl("https://cineflixapp.duckdns.org/")
+            }
+        }
+        val btnClearAndRetry = makeActionBtn("🧹 Limpiar caché", Color.parseColor("#27273A"), Color.parseColor("#A78BFA")) {
+            runCatching { webView.clearCache(true) }
+            if (webViewRenderProcessCrashed) {
+                recreate()
+            } else {
+                hasMainFrameLoadError = false
+                hideWebLoadErrorOverlay()
+                runCatching { webView.stopLoading() }
+                webView.loadUrl("https://cineflixapp.duckdns.org/")
+            }
+        }
+
+        btnRow.addView(btnErrorRetry, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { rightMargin = dpToPx(12) })
+        btnRow.addView(btnClearAndRetry, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ))
+
+        card.addView(btnRow)
+        overlay.addView(card)
+        return overlay
+    }
+
+    private fun showWebLoadErrorOverlay(title: String, message: String, diagnostic: String) {
+        if (!::errorOverlay.isInitialized) return
+        val uaChrome = runCatching {
+            val ua = webView.settings.userAgentString.orEmpty()
+            Regex("Chrome/([0-9.]+)").find(ua)?.groupValues?.getOrNull(1) ?: "WebView"
+        }.getOrDefault("WebView")
+        val devInfo = "${Build.MANUFACTURER} ${Build.MODEL} · Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) · Chrome/$uaChrome"
+        tvErrorTitle.text = title
+        tvErrorDetail.text = message
+        tvErrorDiag.text = "$diagnostic\n$devInfo"
+        errorOverlay.visibility = View.VISIBLE
+        btnErrorRetry.post { btnErrorRetry.requestFocus() }
+    }
+
+    private fun hideWebLoadErrorOverlay() {
+        if (!::errorOverlay.isInitialized) return
+        if (errorOverlay.visibility != View.GONE) {
+            errorOverlay.visibility = View.GONE
+            if (::webView.isInitialized) {
+                webView.requestFocus()
+            }
         }
     }
 }

@@ -103,6 +103,42 @@ object StorageAndRamHygiene {
         val prioritizeTimeOverSizeThresholds: Boolean
     )
 
+    data class DeviceCodecCapabilities(
+        val hwHevc: Boolean,
+        val hwHevcMain10: Boolean,
+        val hwHevc4k: Boolean,
+        val hwAvc4k: Boolean,
+        val hwDolbyVision: Boolean,
+        val hwAv1: Boolean
+    ) {
+        val hw4k: Boolean get() = hwHevc4k || hwAvc4k
+        val maxHwHeight: Int get() = if (hw4k) 2160 else 1080
+    }
+
+    @Volatile
+    private var cachedCodecCapabilities: DeviceCodecCapabilities? = null
+
+    fun estimateStreamBitrateBps(fileSizeBytes: Long, durationMs: Long): Long {
+        if (fileSizeBytes <= 0L || durationMs < 5_000L) return 0L
+        return ((fileSizeBytes.toDouble() * 8_000.0) / durationMs.toDouble()).toLong().coerceAtLeast(0L)
+    }
+
+    /**
+     * Adapts `(bufferForPlaybackMs, bufferForPlaybackAfterRebufferMs)` to source bitrate:
+     *  - `<= 8 Mbps`   -> `1.5 s / 2.8 s` (sub-1.5s first frame on light/standard streams)
+     *  - `8–15 Mbps`   -> `2.2 s / 4.0 s`
+     *  - `15–28 Mbps`  -> `3.8 s / 5.5 s` (`3.5–5 s` / `5–7 s` cushion for heavy 1080p/4K WEB-DL)
+     *  - `> 28 Mbps`   -> `4.5 s / 6.5 s` (`3.5–5 s` / `5–7 s` cushion for 4K Remuxes)
+     */
+    fun computeAdaptivePlaybackBufferThresholdsMs(estimatedBitrateBps: Long): Pair<Int, Int> {
+        return when {
+            estimatedBitrateBps <= 8_000_000L -> Pair(1_500, 2_800)
+            estimatedBitrateBps <= 15_000_000L -> Pair(2_200, 4_000)
+            estimatedBitrateBps <= 28_000_000L -> Pair(3_800, 5_500)
+            else -> Pair(4_500, 6_500)
+        }
+    }
+
     fun computeOptimalPlayerRamBudget(totalDeviceRamBytes: Long, isTv: Boolean): PlayerRamBudget {
         val mb = 1024 * 1024
         return when {
@@ -110,8 +146,8 @@ object StorageAndRamHygiene {
                 exoTargetBufferBytes = 18 * mb,
                 minBufferMs = 12_000,
                 maxBufferMs = 24_000,
-                bufferForPlaybackMs = 2_500,
-                bufferForPlaybackAfterRebufferMs = 4_500,
+                bufferForPlaybackMs = 1_500,
+                bufferForPlaybackAfterRebufferMs = 2_500,
                 localServerPrefetchBytes = 2L * mb,
                 prioritizeTimeOverSizeThresholds = false
             )
@@ -119,8 +155,8 @@ object StorageAndRamHygiene {
                 exoTargetBufferBytes = 28 * mb,
                 minBufferMs = 15_000,
                 maxBufferMs = 30_000,
-                bufferForPlaybackMs = 2_500,
-                bufferForPlaybackAfterRebufferMs = 4_500,
+                bufferForPlaybackMs = 1_500,
+                bufferForPlaybackAfterRebufferMs = 2_500,
                 localServerPrefetchBytes = 4L * mb,
                 prioritizeTimeOverSizeThresholds = false
             )
@@ -128,8 +164,8 @@ object StorageAndRamHygiene {
                 exoTargetBufferBytes = 40 * mb,
                 minBufferMs = 18_000,
                 maxBufferMs = 35_000,
-                bufferForPlaybackMs = 2_500,
-                bufferForPlaybackAfterRebufferMs = 4_500,
+                bufferForPlaybackMs = 1_500,
+                bufferForPlaybackAfterRebufferMs = 2_500,
                 localServerPrefetchBytes = 4L * mb,
                 prioritizeTimeOverSizeThresholds = false
             )
@@ -137,15 +173,94 @@ object StorageAndRamHygiene {
                 exoTargetBufferBytes = 56 * mb,
                 minBufferMs = 20_000,
                 maxBufferMs = 40_000,
-                bufferForPlaybackMs = 2_500,
-                bufferForPlaybackAfterRebufferMs = 4_500,
+                bufferForPlaybackMs = 1_500,
+                bufferForPlaybackAfterRebufferMs = 2_500,
                 localServerPrefetchBytes = 4L * mb,
                 prioritizeTimeOverSizeThresholds = false
             )
         }
     }
 
-    fun resolvePlayerRamBudget(context: Context): PlayerRamBudget {
+    /**
+     * Computes `PlayerRamBudget` consulting BOTH `totalDeviceRamBytes` AND `Runtime.getRuntime().maxMemory()`
+     * (`jvmMaxMemoryBytes`) plus `estimatedBitrateBps`:
+     *  - `<= 2 GB` 32-bit TVs -> safe `20–32 MB` `exoTargetBufferBytes` (clamped by `30%` of JVM heap)
+     *  - `>= 4 GB` RAM with ample JVM heap (`>= 256–384 MB`) -> `64–96 MB` `exoTargetBufferBytes`
+     *  - `prioritizeTimeOverSizeThresholds = false` ALWAYS (no OOM).
+     */
+    fun computeOptimalPlayerRamBudget(
+        totalDeviceRamBytes: Long,
+        isTv: Boolean,
+        jvmMaxMemoryBytes: Long,
+        estimatedBitrateBps: Long = 0L
+    ): PlayerRamBudget {
+        if (jvmMaxMemoryBytes <= 0L && estimatedBitrateBps <= 0L) {
+            return computeOptimalPlayerRamBudget(totalDeviceRamBytes, isTv)
+        }
+        val mbL = 1024L * 1024L
+        val (playbackMs, rebufferMs) = computeAdaptivePlaybackBufferThresholdsMs(estimatedBitrateBps)
+
+        val desiredTargetBytes: Long
+        val minBufMs: Int
+        val maxBufMs: Int
+        val localPrefetch: Long
+
+        when {
+            totalDeviceRamBytes in 1..(1_650L * mbL) -> {
+                desiredTargetBytes = 20L * mbL
+                minBufMs = 12_000
+                maxBufMs = 24_000
+                localPrefetch = 2L * mbL
+            }
+            totalDeviceRamBytes in 1..(2_700L * mbL) || (isTv && totalDeviceRamBytes <= 0L) -> {
+                desiredTargetBytes = if (jvmMaxMemoryBytes >= 224L * mbL) 32L * mbL else 28L * mbL
+                minBufMs = 15_000
+                maxBufMs = 30_000
+                localPrefetch = 4L * mbL
+            }
+            totalDeviceRamBytes < 3_750L * mbL -> {
+                desiredTargetBytes = 44L * mbL
+                minBufMs = 18_000
+                maxBufMs = 36_000
+                localPrefetch = 4L * mbL
+            }
+            totalDeviceRamBytes <= 5_600L * mbL -> {
+                desiredTargetBytes = if (jvmMaxMemoryBytes >= 224L * mbL) 64L * mbL else 48L * mbL
+                minBufMs = 20_000
+                maxBufMs = 45_000
+                localPrefetch = 6L * mbL
+            }
+            else -> {
+                desiredTargetBytes = when {
+                    jvmMaxMemoryBytes >= 360L * mbL -> 96L * mbL
+                    jvmMaxMemoryBytes >= 256L * mbL -> 72L * mbL
+                    else -> 56L * mbL
+                }
+                minBufMs = 22_000
+                maxBufMs = 50_000
+                localPrefetch = 6L * mbL
+            }
+        }
+
+        val heapSafeCap = if (jvmMaxMemoryBytes > 0L) {
+            ((jvmMaxMemoryBytes * 30L) / 100L).coerceIn(16L * mbL, 96L * mbL)
+        } else {
+            desiredTargetBytes
+        }
+        val finalTargetBytes = minOf(desiredTargetBytes, heapSafeCap).coerceIn(16L * mbL, 96L * mbL).toInt()
+
+        return PlayerRamBudget(
+            exoTargetBufferBytes = finalTargetBytes,
+            minBufferMs = maxOf(minBufMs, rebufferMs + 4_000),
+            maxBufferMs = maxOf(maxBufMs, rebufferMs + 16_000),
+            bufferForPlaybackMs = playbackMs,
+            bufferForPlaybackAfterRebufferMs = rebufferMs,
+            localServerPrefetchBytes = localPrefetch,
+            prioritizeTimeOverSizeThresholds = false
+        )
+    }
+
+    fun resolvePlayerRamBudget(context: Context, estimatedBitrateBps: Long = 0L): PlayerRamBudget {
         val isTv = isTelevision(context)
         val totalRam = try {
             val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
@@ -155,7 +270,149 @@ object StorageAndRamHygiene {
         } catch (_: Throwable) {
             0L
         }
-        return computeOptimalPlayerRamBudget(totalRam, isTv)
+        val jvmMax = try {
+            Runtime.getRuntime().maxMemory()
+        } catch (_: Throwable) {
+            0L
+        }
+        return computeOptimalPlayerRamBudget(totalRam, isTv, jvmMax, estimatedBitrateBps)
+    }
+
+    private fun isHardwareMediaCodec(info: android.media.MediaCodecInfo): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            return info.isHardwareAccelerated && !info.isSoftwareOnly
+        }
+        val n = info.name.lowercase(Locale.ROOT)
+        if (n.startsWith("omx.google.") ||
+            n.startsWith("c2.android.") ||
+            n.startsWith("omx.ffmpeg.") ||
+            n.startsWith("omx.sec.avc.sw.") ||
+            n.startsWith("omx.sec.hevc.sw.") ||
+            n.contains(".sw.") ||
+            n.endsWith(".sw")
+        ) {
+            return false
+        }
+        return n.startsWith("omx.") || n.startsWith("c2.")
+    }
+
+    fun inspectHardwareVideoCapabilities(): DeviceCodecCapabilities {
+        cachedCodecCapabilities?.let { return it }
+        var hwHevc = false
+        var hwHevcMain10 = false
+        var hwHevc4k = false
+        var hwAvc4k = false
+        var hwDolbyVision = false
+        var hwAv1 = false
+
+        try {
+            val list = android.media.MediaCodecList(android.media.MediaCodecList.ALL_CODECS)
+            for (info in list.codecInfos) {
+                if (info == null || info.isEncoder || !isHardwareMediaCodec(info)) continue
+                for (rawType in info.supportedTypes) {
+                    val mime = rawType.lowercase(Locale.ROOT)
+                    when (mime) {
+                        "video/hevc" -> {
+                            hwHevc = true
+                            val caps = runCatching { info.getCapabilitiesForType(rawType) }.getOrNull()
+                            if (caps != null) {
+                                val vc = caps.videoCapabilities
+                                if (vc != null && (vc.isSizeSupported(3840, 2160) || vc.supportedWidths.upper >= 3840)) {
+                                    hwHevc4k = true
+                                }
+                                val pls = caps.profileLevels
+                                if (pls != null) {
+                                    for (pl in pls) {
+                                        // HEVCProfileMain10 = 0x02, Main10HDR10 = 0x1000, Main10HDR10Plus = 0x2000
+                                        if (pl.profile == android.media.MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10 ||
+                                            pl.profile == 0x1000 ||
+                                            pl.profile == 0x2000
+                                        ) {
+                                            hwHevcMain10 = true
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        "video/avc" -> {
+                            val vc = runCatching { info.getCapabilitiesForType(rawType)?.videoCapabilities }.getOrNull()
+                            if (vc != null && (vc.isSizeSupported(3840, 2160) || vc.supportedWidths.upper >= 3840)) {
+                                hwAvc4k = true
+                            }
+                        }
+                        "video/dolby-vision" -> hwDolbyVision = true
+                        "video/av01" -> hwAv1 = true
+                    }
+                }
+            }
+        } catch (e: Throwable) {
+            Log.w(TAG, "Hardware MediaCodecList inspection fallback: ${e.message}")
+            hwHevc = true
+        }
+
+        return DeviceCodecCapabilities(
+            hwHevc = hwHevc,
+            hwHevcMain10 = hwHevcMain10,
+            hwHevc4k = hwHevc4k,
+            hwAvc4k = hwAvc4k,
+            hwDolbyVision = hwDolbyVision,
+            hwAv1 = hwAv1
+        ).also { cachedCodecCapabilities = it }
+    }
+
+    fun buildDeviceCapabilitiesJson(
+        context: Context,
+        isCastActive: Boolean,
+        lastMeasuredMbps: Double,
+        videoCacheLimitBytes: Long = 0L
+    ): String {
+        val mbL = 1024L * 1024L
+        val isTv = isTelevision(context)
+        val totalRamBytes = try {
+            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            val memInfo = ActivityManager.MemoryInfo()
+            am?.getMemoryInfo(memInfo)
+            memInfo.totalMem
+        } catch (_: Throwable) {
+            0L
+        }
+        val jvmMaxBytes = try {
+            Runtime.getRuntime().maxMemory()
+        } catch (_: Throwable) {
+            0L
+        }
+        val freeDiskBytes = try {
+            context.cacheDir.mkdirs()
+            val stat = android.os.StatFs(context.cacheDir.absolutePath)
+            val avail = stat.availableBytes
+            if (avail > 0L) avail else context.cacheDir.usableSpace
+        } catch (_: Throwable) {
+            runCatching { context.cacheDir.usableSpace }.getOrDefault(0L)
+        }
+        val caps = inspectHardwareVideoCapabilities()
+        val cleanMbps = if (lastMeasuredMbps.isFinite() && lastMeasuredMbps > 0.0) {
+            Math.round(lastMeasuredMbps * 100.0) / 100.0
+        } else {
+            0.0
+        }
+        return JSONObject().apply {
+            put("ramMB", (totalRamBytes / mbL).coerceAtLeast(0L))
+            put("jvmMaxHeapMB", (jvmMaxBytes / mbL).coerceAtLeast(0L))
+            put("freeDiskMB", (freeDiskBytes / mbL).coerceAtLeast(0L))
+            if (videoCacheLimitBytes > 0L) {
+                put("videoCacheLimitMB", videoCacheLimitBytes / mbL)
+            }
+            put("isTv", isTv)
+            put("hwHevc", caps.hwHevc)
+            put("hwHevcMain10", caps.hwHevcMain10)
+            put("hw4k", caps.hw4k)
+            put("hwHevc4k", caps.hwHevc4k)
+            put("hwDolbyVision", caps.hwDolbyVision)
+            put("hwAv1", caps.hwAv1)
+            put("maxHwHeight", caps.maxHwHeight)
+            put("isCastActive", isCastActive)
+            put("lastMeasuredMbps", cleanMbps)
+        }.toString()
     }
 
     @Volatile
@@ -329,15 +586,15 @@ object StorageAndRamHygiene {
     fun ensureTdlibCacheSkeleton(cacheBase: File) {
         try {
             if (!cacheBase.exists()) cacheBase.mkdirs()
-            cacheBase.setReadable(true, false)
-            cacheBase.setWritable(true, false)
-            cacheBase.setExecutable(true, false)
+            cacheBase.setReadable(true, true)
+            cacheBase.setWritable(true, true)
+            cacheBase.setExecutable(true, true)
             for (sub in TDLIB_REQUIRED_CACHE_SUBDIRS) {
                 val d = File(cacheBase, sub)
                 if (!d.exists()) d.mkdirs()
-                d.setReadable(true, false)
-                d.setWritable(true, false)
-                d.setExecutable(true, false)
+                d.setReadable(true, true)
+                d.setWritable(true, true)
+                d.setExecutable(true, true)
             }
         } catch (_: Throwable) {}
     }
@@ -348,9 +605,11 @@ object StorageAndRamHygiene {
      */
     fun cleanEphemeralCacheArtifacts(
         cacheDir: File,
-        maxCrashReportAgeMs: Long = 0L,
+        maxCrashReportAgeMs: Long = 5L * 60_000L,
         maxOtaApkAgeMs: Long = 20L * 60_000L,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        externalDownloadsDir: File? = null,
+        externalCacheDir: File? = null
     ): Long {
         var reclaimed = 0L
         if (!cacheDir.exists()) return 0L
@@ -390,19 +649,33 @@ object StorageAndRamHygiene {
             }
         }
 
-        // 3. Best-effort cleanup of stale Downloads/cineflix_update.apk
-        try {
-            val pubDownloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-            if (pubDownloads != null && pubDownloads.exists()) {
-                val extApk = File(pubDownloads, "cineflix_update.apk")
-                if (extApk.exists() && (maxOtaApkAgeMs <= 0L || (nowMs - extApk.lastModified()) >= maxOtaApkAgeMs)) {
-                    val len = extApk.length()
-                    if (extApk.delete()) {
-                        reclaimed += len
+        // 3. Best-effort cleanup of stale cineflix_update*.apk in app-scoped Downloads, legacy externalCacheDir, & public Downloads
+        val candidateDownloadDirs = buildList {
+            if (externalDownloadsDir != null) add(externalDownloadsDir)
+            if (externalCacheDir != null && externalCacheDir != externalDownloadsDir) add(externalCacheDir)
+            try {
+                val pubDownloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                if (pubDownloads != null && pubDownloads != externalDownloadsDir && pubDownloads != externalCacheDir) add(pubDownloads)
+            } catch (_: Throwable) {}
+        }
+        for (dlDir in candidateDownloadDirs) {
+            try {
+                if (!dlDir.exists() || !dlDir.isDirectory) continue
+                dlDir.listFiles()?.forEach { f ->
+                    val nl = f.name.lowercase(Locale.ROOT)
+                    val isOtaApk = f.isFile && nl.endsWith(".apk") &&
+                        (nl.startsWith("cineflix_update") || dlDir == externalCacheDir)
+                    if (isOtaApk) {
+                        if (maxOtaApkAgeMs <= 0L || (nowMs - f.lastModified()) >= maxOtaApkAgeMs) {
+                            val len = f.length()
+                            if (runCatching { f.delete() }.getOrDefault(false)) {
+                                reclaimed += len
+                            }
+                        }
                     }
                 }
-            }
-        } catch (_: Throwable) {}
+            } catch (_: Throwable) {}
+        }
 
         if (reclaimed > 0L) {
             Log.i(TAG, "🧹 Reclaimed ${reclaimed / 1024} KB of ephemeral APK/log/image cache artifacts")
@@ -410,33 +683,41 @@ object StorageAndRamHygiene {
         return reclaimed
     }
 
-    private val sharedCompatSslSocketFactory: javax.net.ssl.SSLSocketFactory? by lazy {
-        try {
-            val trustAllCerts = arrayOf<javax.net.ssl.TrustManager>(object : javax.net.ssl.X509TrustManager {
-                override fun getAcceptedIssuers(): Array<java.security.cert.X509Certificate> = emptyArray()
-                override fun checkClientTrusted(certs: Array<java.security.cert.X509Certificate>?, authType: String?) {}
-                override fun checkServerTrusted(certs: Array<java.security.cert.X509Certificate>?, authType: String?) {}
-            })
-            val sc = javax.net.ssl.SSLContext.getInstance("TLS")
-            sc.init(null, trustAllCerts, java.security.SecureRandom())
-            sc.socketFactory
-        } catch (_: Throwable) {
-            null
-        }
+    @Volatile
+    private var appContext: Context? = null
+
+    /** Registers the application Context so legacy API 21–25 HTTPS connections can load bundled ISRG roots. */
+    fun init(context: Context) {
+        appContext = context.applicationContext ?: context
     }
 
-    private val sharedCompatHostnameVerifier = javax.net.ssl.HostnameVerifier { _, _ -> true }
+    /**
+     * Resolves the app's root data directory safely across API 21–35 (`Context.getDataDir()` was
+     * introduced in Android 7.0 / API 24 and throws `NoSuchMethodError` on Fire OS 5 / Android 5.1).
+     */
+    fun resolveAppDataDir(context: Context): File {
+        val appCtx = context.applicationContext ?: context
+        if (appContext == null) appContext = appCtx
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            runCatching { appCtx.dataDir }.getOrNull()?.let { return it }
+        }
+        return appCtx.filesDir.parentFile ?: appCtx.filesDir
+    }
 
     /**
-     * Opens an HTTP/HTTPS connection compatible with older Android 5-7 TV boxes whose system trust store
-     * has expired ISRG Root X1 Let's Encrypt roots, reusing a single lazy `SSLContext` instead of
-     * allocating a new `SSLContext` + `SecureRandom` per request.
+     * Opens an HTTP/HTTPS connection compatible with older Android 5-7 TV boxes (including Fire OS 5 & 6)
+     * whose system trust store lacks ISRG Root X1/X2 Let's Encrypt roots, using [LegacyTlsSupport]'s
+     * verified System + ISRG trust store and standard strict hostname verification (zero trust-all bypass).
      */
-    fun openCompatUrlConnection(urlStr: String): java.net.HttpURLConnection {
+    fun openCompatUrlConnection(urlStr: String, context: Context? = appContext): java.net.HttpURLConnection {
         val conn = java.net.URL(urlStr).openConnection() as java.net.HttpURLConnection
-        if (conn is javax.net.ssl.HttpsURLConnection && Build.VERSION.SDK_INT < Build.VERSION_CODES.N_MR1) {
-            sharedCompatSslSocketFactory?.let { conn.sslSocketFactory = it }
-            conn.hostnameVerifier = sharedCompatHostnameVerifier
+        if (conn is javax.net.ssl.HttpsURLConnection && Build.VERSION.SDK_INT <= Build.VERSION_CODES.N_MR1) {
+            val ctx = context ?: appContext
+            if (ctx != null) {
+                LegacyTlsSupport.getOrCreateSslBundle(ctx)?.let { (factory, _) ->
+                    conn.sslSocketFactory = factory
+                }
+            }
         }
         return conn
     }
@@ -459,6 +740,9 @@ object StorageAndRamHygiene {
             File(defaultProfile, "Code Cache"),
             File(defaultProfile, "GPUCache"),
             File(defaultProfile, "DawnCache"),
+            File(defaultProfile, "DawnGraphiteCache"),
+            File(defaultProfile, "DawnWebGPUCache"),
+            File(defaultProfile, "Shared Dictionary"),
             File(defaultProfile, "blob_storage"),
             File(defaultProfile, "File System"),
             File(defaultProfile, "Service Worker/CacheStorage"),
@@ -576,6 +860,42 @@ object StorageAndRamHygiene {
     }
 
     /**
+     * Fast pre-WebView check invoked on cold process boot BEFORE `WebView(context)` opens any
+     * `SimpleCache` / `Code Cache` / `GPUCache` descriptors, short-circuiting as soon as
+     * cumulative bytes exceed [maxCacheBytes] to minimize main-thread cold-start I/O.
+     */
+    fun shouldStagePreWebViewPurge(dataDir: File, cacheDir: File, maxCacheBytes: Long): Boolean {
+        if (isWebViewInitializedInProcess() || maxCacheBytes <= 0L) return false
+        val webViewRoot = File(dataDir, "app_webview")
+        val spareMetricsFile = File(webViewRoot, "BrowserMetrics-spare.pma")
+        var running = if (spareMetricsFile.isFile) measurePhysicalOrLogicalFileBytes(spareMetricsFile) else 0L
+        if (running > maxCacheBytes) return true
+
+        val stack = ArrayDeque<File>()
+        for (dir in getWebViewDisposableDirs(dataDir, cacheDir)) {
+            if (dir.exists()) stack.addLast(dir)
+        }
+        while (stack.isNotEmpty()) {
+            val cur = stack.removeLast()
+            if (cur.isFile) {
+                running += measurePhysicalOrLogicalFileBytes(cur)
+                if (running > maxCacheBytes) return true
+                continue
+            }
+            val children = try { cur.listFiles() } catch (_: Throwable) { null } ?: continue
+            for (c in children) {
+                if (c.isDirectory) {
+                    stack.addLast(c)
+                } else {
+                    running += measurePhysicalOrLogicalFileBytes(c)
+                    if (running > maxCacheBytes) return true
+                }
+            }
+        }
+        return false
+    }
+
+    /**
      * Checks Chromium WebView's disposable HTTP/Code/GPU/Blob/Crashpad/OPFS/ServiceWorker caches and
      * enforces [maxCacheBytes] (or unconditionally if `maxCacheBytes <= 0L`).
      *
@@ -641,44 +961,49 @@ object StorageAndRamHygiene {
 
     fun measureAppStorageBytes(dataDir: File, cacheDir: File): StorageReport {
         val tdlibDataDir = File(dataDir, "files/tdlib_data")
+        val tdlibDataAltDir = File(dataDir, "files/tdlib_data_alt")
         val tdlibCacheDir = File(cacheDir, "tdlib_files")
         val webViewRoot = File(dataDir, "app_webview")
         val spareMetricsFile = File(webViewRoot, "BrowserMetrics-spare.pma")
-        val spareMetricsBytes = if (spareMetricsFile.isFile) spareMetricsFile.length().coerceAtLeast(0L) else 0L
+        val spareMetricsBytes = if (spareMetricsFile.isFile) measurePhysicalOrLogicalFileBytes(spareMetricsFile) else 0L
 
-        val tdlibDataBytes = measureDirectoryBytes(tdlibDataDir)
-        val tdlibCacheBytes = measureDirectoryBytes(tdlibCacheDir)
+        val tdlibDataBytes = measureDirectoryAllocatedBytes(tdlibDataDir) + measureDirectoryAllocatedBytes(tdlibDataAltDir)
+        val tdlibCacheBytes = measureDirectoryAllocatedBytes(tdlibCacheDir)
 
         val disposableDirs = getWebViewDisposableDirs(dataDir, cacheDir)
         var webViewDisposableBytes = spareMetricsBytes
         for (d in disposableDirs) {
-            webViewDisposableBytes += measureDirectoryBytes(d)
+            webViewDisposableBytes += measureDirectoryAllocatedBytes(d)
         }
         val stagedCacheTrashBytes = cacheDir.listFiles()
             ?.filter { it.name.startsWith(WEBVIEW_TRASH_PREFIX) }
-            ?.sumOf { measureDirectoryBytes(it) }
+            ?.sumOf { measureDirectoryAllocatedBytes(it) }
             ?: 0L
         val stagedDataTrashBytes = if (dataDir.absolutePath != cacheDir.absolutePath) {
             dataDir.listFiles()
                 ?.filter { it.name.startsWith(WEBVIEW_TRASH_PREFIX) }
-                ?.sumOf { measureDirectoryBytes(it) }
+                ?.sumOf { measureDirectoryAllocatedBytes(it) }
                 ?: 0L
         } else {
             0L
         }
         webViewDisposableBytes += stagedCacheTrashBytes + stagedDataTrashBytes
 
-        val totalWebViewRoot = measureDirectoryBytes(webViewRoot)
+        val totalWebViewRoot = measureDirectoryAllocatedBytes(webViewRoot)
         val disposableInsideRoot = spareMetricsBytes + disposableDirs
             .filter { it.absolutePath.startsWith(webViewRoot.absolutePath) }
-            .sumOf { measureDirectoryBytes(it) }
+            .sumOf { measureDirectoryAllocatedBytes(it) }
         val webViewPersistentBytes = (totalWebViewRoot - disposableInsideRoot).coerceAtLeast(0L)
 
-        val totalCacheDir = measureDirectoryBytes(cacheDir)
         val cacheWebViewPortion = stagedCacheTrashBytes + disposableDirs
             .filter { it.absolutePath.startsWith(cacheDir.absolutePath) }
-            .sumOf { measureDirectoryBytes(it) }
-        val otherCacheBytes = (totalCacheDir - tdlibCacheBytes - cacheWebViewPortion).coerceAtLeast(0L)
+            .sumOf { measureDirectoryAllocatedBytes(it) }
+        val nonTdlibCacheDirBytes = (measureDirectoryAllocatedBytes(cacheDir) - tdlibCacheBytes - cacheWebViewPortion)
+            .coerceAtLeast(0L)
+        val extraAppDirsBytes = measureDirectoryAllocatedBytes(File(dataDir, "code_cache")) +
+            measureDirectoryAllocatedBytes(File(dataDir, "databases")) +
+            measureDirectoryAllocatedBytes(File(dataDir, "no_backup"))
+        val otherCacheBytes = nonTdlibCacheDirBytes + extraAppDirsBytes
 
         return StorageReport(
             tdlibDataBytes = tdlibDataBytes,
@@ -690,20 +1015,230 @@ object StorageAndRamHygiene {
     }
 
     /**
-     * JavaScript snippet injected once per session into the Android WebView to:
-     *  1. Unregister unused Service Workers (`/sw.js` is only needed for browser GramJS streaming,
+     * JavaScript snippet injected into the Android WebView to:
+     *  1. Prevent LevelDB write amplification in `cineflix_storage` IndexedDB by skipping redundant
+     *     `>3 MB` `store.put()` writes ONLY when the full character-level FNV-1a catalog digest
+     *     (including string IDs, ISO `updated_at`, titles, posters, and `_alt_search_titles`) matches.
+     *  2. Unregister unused Service Workers (`/sw.js` is only needed for browser GramJS streaming,
      *     never on native Android where `LocalStreamServer` streams directly).
-     *  2. Purge all `CacheStorage` (`window.caches`) buckets and OPFS (Origin Private File System) ROM blobs.
-     *  3. Evict obsolete `v1`/`v2`/`v3` catalog entries in `cineflix_storage` IndexedDB and any
-     *     leftover web-emulator ROM IndexedDB databases while keeping `v4` movies, `v3` series,
-     *     `localStorage`, and user credentials intact.
+     *  3. Purge all `CacheStorage` (`window.caches`) buckets and OPFS ROM blobs (when [forceCompactIdb]).
+     *  4. Evict unused `GramJs:apiCache` (~1.5 MB), expired/oldest-`ts` `tmdb_*` entries (>80 LRU cap,
+     *     guarded continuously at runtime), and obsolete `v1`/`v2`/`v3` catalog keys in BOTH
+     *     `localStorage` and `cineflix_storage` IndexedDB while keeping `v4` movies, `v3` series,
+     *     user credentials, profiles, favorites, and progress intact.
+     *  5. Release Cinema Room `_labBlockCache` RAM buffers upon `CineStream.stop()`, including when
+     *     `/cine/stream.bundle.js` is lazy-loaded later via dynamic `import()`.
      */
     fun buildWebViewStorageHygieneJs(forceCompactIdb: Boolean = false): String {
         val forceFlag = if (forceCompactIdb) "true" else "false"
         return """
             (function() {
+                try {
+                    if (!window.__cfIdbDedupInstalled && window.IDBObjectStore && window.IDBObjectStore.prototype) {
+                        window.__cfIdbDedupInstalled = true;
+                        window.__cfIdbConfirmedSig = window.__cfIdbConfirmedSig || {};
+                        var origGet = window.IDBObjectStore.prototype.get;
+                        var origPut = window.IDBObjectStore.prototype.put;
+                        var origDel = window.IDBObjectStore.prototype.delete;
+                        var origCount = window.IDBObjectStore.prototype.count;
+                        function isTrackedCatalogKey(k) {
+                            return typeof k === 'string' && (
+                                k.indexOf('cineflix_movies_cache') === 0 ||
+                                k.indexOf('cineflix_catalog_cache') === 0
+                            );
+                        }
+                        function hashVal(h, val) {
+                            if (val === null || val === undefined || val === '') return h;
+                            if (typeof val === 'number') return Math.imul(h ^ (val | 0), 16777619) >>> 0;
+                            var s = typeof val === 'string' ? val : String(val);
+                            var len = s.length;
+                            h = Math.imul(h ^ len, 16777619) >>> 0;
+                            var c = 0;
+                            while (c + 3 < len) {
+                                var w = (s.charCodeAt(c) << 24) ^ (s.charCodeAt(c + 1) << 16) ^ (s.charCodeAt(c + 2) << 8) ^ s.charCodeAt(c + 3);
+                                h = Math.imul(h ^ w, 16777619) >>> 0;
+                                c += 4;
+                            }
+                            while (c < len) {
+                                h = Math.imul(h ^ s.charCodeAt(c), 16777619) >>> 0;
+                                c++;
+                            }
+                            return h;
+                        }
+                        function computeCatalogSig(arr) {
+                            if (!Array.isArray(arr) || arr.length === 0) return '';
+                            var h = 2166136261 >>> 0;
+                            for (var i = 0; i < arr.length; i++) {
+                                var it = arr[i];
+                                if (!it) continue;
+                                h = hashVal(h, it.id);
+                                h = hashVal(h, it.updated_at || it.date || it.created_at);
+                                h = hashVal(h, it.title);
+                                h = hashVal(h, it.search_title || it.payload);
+                                h = hashVal(h, it.tmdb_id);
+                                h = hashVal(h, it.tmdb_poster);
+                                var metaNum = ((Number(it.year || 0) | 0) << 16) ^
+                                    ((Number(it.episodes_count || 0) | 0) << 4) ^
+                                    ((Number(it.seasons_count || 0) | 0) << 1) ^
+                                    (it.is_estreno ? 1 : 0);
+                                h = Math.imul(h ^ metaNum, 16777619) >>> 0;
+                                if (Array.isArray(it._alt_search_titles) && it._alt_search_titles.length > 0) {
+                                    for (var a = 0; a < it._alt_search_titles.length; a++) {
+                                        h = hashVal(h, it._alt_search_titles[a]);
+                                    }
+                                }
+                            }
+                            var firstId = arr[0] && arr[0].id != null ? String(arr[0].id) : '';
+                            var lastId = arr[arr.length - 1] && arr[arr.length - 1].id != null ? String(arr[arr.length - 1].id) : '';
+                            return arr.length + ':' + firstId + ':' + lastId + ':' + h.toString(16);
+                        }
+                        window.IDBObjectStore.prototype.get = function(key) {
+                            var req = origGet.apply(this, arguments);
+                            if (this && this.name === 'cache' && isTrackedCatalogKey(key)) {
+                                req.addEventListener('success', function() {
+                                    try {
+                                        var sig = computeCatalogSig(req.result);
+                                        if (sig) window.__cfIdbConfirmedSig[key] = sig;
+                                    } catch (_) {}
+                                });
+                            }
+                            return req;
+                        };
+                        window.IDBObjectStore.prototype.put = function(value, key) {
+                            if (this && this.name === 'cache' && isTrackedCatalogKey(key) && Array.isArray(value) && value.length > 0) {
+                                var newSig = computeCatalogSig(value);
+                                if (newSig && !$forceFlag && window.__cfIdbConfirmedSig[key] === newSig && typeof origCount === 'function') {
+                                    return origCount.call(this, '__cf_noop__');
+                                }
+                                var putReq = origPut.apply(this, arguments);
+                                if (newSig) {
+                                    putReq.addEventListener('success', function() {
+                                        window.__cfIdbConfirmedSig[key] = newSig;
+                                    });
+                                }
+                                return putReq;
+                            }
+                            return origPut.apply(this, arguments);
+                        };
+                        window.IDBObjectStore.prototype.delete = function(key) {
+                            if (this && this.name === 'cache' && typeof key === 'string' && window.__cfIdbConfirmedSig) {
+                                delete window.__cfIdbConfirmedSig[key];
+                            }
+                            return origDel.apply(this, arguments);
+                        };
+                    }
+                } catch (_) {}
+                function hookCineStreamObj(cs) {
+                    try {
+                        if (cs && typeof cs.stop === 'function' && !cs.stop.__cfMemHooked) {
+                            var origStop = cs.stop;
+                            var wrappedStop = function() {
+                                try {
+                                    if (window._lastActiveStreamInfo && typeof window._lastActiveStreamInfo.releaseMemory === 'function') {
+                                        window._lastActiveStreamInfo.releaseMemory();
+                                    }
+                                } catch (_) {}
+                                return origStop.apply(this, arguments);
+                            };
+                            wrappedStop.__cfMemHooked = true;
+                            cs.stop = wrappedStop;
+                        }
+                    } catch (_) {}
+                }
+                try {
+                    if (window.CineStream) {
+                        hookCineStreamObj(window.CineStream);
+                    }
+                    if (!window.__cfCineStreamPropHooked) {
+                        window.__cfCineStreamPropHooked = true;
+                        var _csVal = window.CineStream;
+                        Object.defineProperty(window, 'CineStream', {
+                            configurable: true,
+                            enumerable: true,
+                            get: function() { return _csVal; },
+                            set: function(v) {
+                                _csVal = v;
+                                hookCineStreamObj(v);
+                            }
+                        });
+                    }
+                } catch (_) {}
+                function trimTmdbLocalStorage(maxKeys) {
+                    if (!window.localStorage) return;
+                    var nowMs = Date.now();
+                    var ttlMs = 604800000;
+                    var entries = [];
+                    var expiredKeys = [];
+                    var tsRe = /"ts"\s*:\s*(\d+)/;
+                    for (var ti = 0; ti < window.localStorage.length; ti++) {
+                        var lk = window.localStorage.key(ti);
+                        if (!lk || lk.indexOf('tmdb_') !== 0) continue;
+                        var raw = null;
+                        try { raw = window.localStorage.getItem(lk); } catch (_) {}
+                        var m = raw ? tsRe.exec(raw) : null;
+                        var ts = m ? Number(m[1]) : 0;
+                        if (!ts || (nowMs - ts) > ttlMs) {
+                            expiredKeys.push(lk);
+                        } else {
+                            entries.push({ k: lk, ts: ts });
+                        }
+                    }
+                    for (var eIdx = 0; eIdx < expiredKeys.length; eIdx++) {
+                        try { window.localStorage.removeItem(expiredKeys[eIdx]); } catch (_) {}
+                    }
+                    if (entries.length > maxKeys) {
+                        entries.sort(function(a, b) { return a.ts - b.ts; });
+                        var toDrop = entries.length - maxKeys;
+                        for (var td = 0; td < toDrop; td++) {
+                            try { window.localStorage.removeItem(entries[td].k); } catch (_) {}
+                        }
+                    }
+                }
+                try {
+                    if (!window.__cfLsSetGuardInstalled && window.Storage && window.Storage.prototype && window.localStorage) {
+                        window.__cfLsSetGuardInstalled = true;
+                        var origSetItem = window.Storage.prototype.setItem;
+                        var tmdbWrites = 0;
+                        window.Storage.prototype.setItem = function(k, v) {
+                            if (this === window.localStorage && typeof k === 'string') {
+                                if (k === 'GramJs:apiCache') return;
+                                if (k.indexOf('tmdb_') === 0) {
+                                    tmdbWrites++;
+                                    if (tmdbWrites >= 25) {
+                                        tmdbWrites = 0;
+                                        try { trimTmdbLocalStorage(80); } catch (_) {}
+                                    }
+                                }
+                            }
+                            try {
+                                return origSetItem.apply(this, arguments);
+                            } catch (err) {
+                                if (this === window.localStorage) {
+                                    try { window.localStorage.removeItem('GramJs:apiCache'); trimTmdbLocalStorage(40); } catch (_) {}
+                                    return origSetItem.apply(this, arguments);
+                                }
+                                throw err;
+                            }
+                        };
+                    }
+                } catch (_) {}
                 if (window.__cfNativeStorageHygieneRan && !$forceFlag) return;
                 window.__cfNativeStorageHygieneRan = true;
+                var staleKeys = [
+                    'cineflix_movies_cache', 'cineflix_movies_cache_v1', 'cineflix_movies_cache_v2', 'cineflix_movies_cache_v3',
+                    'cineflix_movies_cache_v1_kids', 'cineflix_movies_cache_v2_kids', 'cineflix_movies_cache_v3_kids',
+                    'cineflix_catalog_cache', 'cineflix_catalog_cache_v1', 'cineflix_catalog_cache_v2',
+                    'cineflix_catalog_cache_v1_kids', 'cineflix_catalog_cache_v2_kids'
+                ];
+                try {
+                    if (window.localStorage) {
+                        try { window.localStorage.removeItem('GramJs:apiCache'); } catch (_) {}
+                        for (var lsIdx = 0; lsIdx < staleKeys.length; lsIdx++) {
+                            try { window.localStorage.removeItem(staleKeys[lsIdx]); } catch (_) {}
+                        }
+                        trimTmdbLocalStorage($forceFlag ? 40 : 80);
+                    }
+                } catch (_) {}
                 try {
                     if (navigator.serviceWorker && typeof navigator.serviceWorker.getRegistrations === 'function') {
                         navigator.serviceWorker.getRegistrations().then(function(regs) {
@@ -745,42 +1280,85 @@ object StorageAndRamHygiene {
                         for (var d = 0; d < staleEmulatorDbs.length; d++) {
                             try { window.indexedDB.deleteDatabase(staleEmulatorDbs[d]); } catch (_) {}
                         }
+                        var pruneCineflixIdb = function() {
+                            var openReq = window.indexedDB.open('cineflix_storage', 1);
+                            openReq.onsuccess = function() {
+                                try {
+                                    var db = openReq.result;
+                                    if (!db.objectStoreNames.contains('cache')) { db.close(); return; }
+                                    var tx = db.transaction('cache', 'readwrite');
+                                    var store = tx.objectStore('cache');
+                                    for (var s = 0; s < staleKeys.length; s++) {
+                                        try { store.delete(staleKeys[s]); } catch (_) {}
+                                    }
+                                    if ($forceFlag) {
+                                        var kidsActive = !!(window.cineflixEnhancements && typeof window.cineflixEnhancements.isKidsActive === 'function' && window.cineflixEnhancements.isKidsActive());
+                                        if (!kidsActive) {
+                                            try { store.delete('cineflix_movies_cache_v4_kids'); } catch (_) {}
+                                            try { store.delete('cineflix_catalog_cache_v3_kids'); } catch (_) {}
+                                        }
+                                    }
+                                    tx.oncomplete = function() { try { db.close(); } catch (_) {} };
+                                    tx.onerror = function() { try { db.close(); } catch (_) {} };
+                                } catch (_) {}
+                            };
+                        };
                         if (typeof window.indexedDB.databases === 'function') {
                             window.indexedDB.databases().then(function(dbs) {
                                 if (!dbs) return;
+                                var hasCineflixDb = false;
                                 for (var j = 0; j < dbs.length; j++) {
                                     var name = dbs[j] && dbs[j].name ? String(dbs[j].name) : '';
-                                    if (name && name !== 'cineflix_storage' &&
-                                        /retroarch|emulator|emularity|dosbox|jsdos|scummvm|opfs/i.test(name)) {
+                                    if (name === 'cineflix_storage') {
+                                        hasCineflixDb = true;
+                                    } else if (name && /retroarch|emulator|emularity|dosbox|jsdos|scummvm|opfs/i.test(name)) {
                                         try { window.indexedDB.deleteDatabase(name); } catch (_) {}
                                     }
                                 }
+                                if (hasCineflixDb) pruneCineflixIdb();
                             }).catch(function(){});
+                        } else if (localStorage.getItem('user_phone') || localStorage.getItem('cineflix_current_phone')) {
+                            pruneCineflixIdb();
                         }
-                        var openReq = window.indexedDB.open('cineflix_storage', 1);
-                        openReq.onsuccess = function() {
-                            try {
-                                var db = openReq.result;
-                                if (!db.objectStoreNames.contains('cache')) { db.close(); return; }
-                                var tx = db.transaction('cache', 'readwrite');
-                                var store = tx.objectStore('cache');
-                                var staleKeys = [
-                                    'cineflix_movies_cache', 'cineflix_movies_cache_v1', 'cineflix_movies_cache_v2', 'cineflix_movies_cache_v3',
-                                    'cineflix_movies_cache_v1_kids', 'cineflix_movies_cache_v2_kids', 'cineflix_movies_cache_v3_kids',
-                                    'cineflix_catalog_cache', 'cineflix_catalog_cache_v1', 'cineflix_catalog_cache_v2',
-                                    'cineflix_catalog_cache_v1_kids', 'cineflix_catalog_cache_v2_kids'
-                                ];
-                                for (var s = 0; s < staleKeys.length; s++) {
-                                    try { store.delete(staleKeys[s]); } catch (_) {}
-                                }
-                                tx.oncomplete = function() { try { db.close(); } catch (_) {} };
-                                tx.onerror = function() { try { db.close(); } catch (_) {} };
-                            } catch (_) {}
-                        };
                     }
                 } catch (_) {}
             })();
         """.trimIndent()
+    }
+
+    internal fun measurePhysicalOrLogicalFileBytes(file: File): Long {
+        val logical = file.length().coerceAtLeast(0L)
+        if (logical == 0L) return 0L
+        return try {
+            val stat = android.system.Os.stat(file.absolutePath)
+            if (stat != null && stat.st_size > 0L) {
+                (stat.st_blocks * 512L).coerceAtLeast(0L)
+            } else {
+                logical
+            }
+        } catch (_: Throwable) {
+            logical
+        }
+    }
+
+    fun measureDirectoryAllocatedBytes(root: File): Long {
+        if (!root.exists()) return 0L
+        if (root.isFile) return measurePhysicalOrLogicalFileBytes(root)
+        var sum = 0L
+        val stack = ArrayDeque<File>()
+        stack.addLast(root)
+        while (stack.isNotEmpty()) {
+            val cur = stack.removeLast()
+            val children = try { cur.listFiles() } catch (_: Throwable) { null } ?: continue
+            for (c in children) {
+                if (c.isDirectory) {
+                    stack.addLast(c)
+                } else {
+                    sum += measurePhysicalOrLogicalFileBytes(c)
+                }
+            }
+        }
+        return sum
     }
 
     fun measureDirectoryBytes(root: File): Long {

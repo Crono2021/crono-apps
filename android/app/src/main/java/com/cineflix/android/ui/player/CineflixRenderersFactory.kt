@@ -2,6 +2,7 @@ package com.cineflix.android.ui.player
 
 import android.content.Context
 import android.os.Handler
+import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.audio.ChannelMixingAudioProcessor
 import androidx.media3.common.audio.ChannelMixingMatrix
@@ -11,26 +12,31 @@ import androidx.media3.exoplayer.audio.AudioRendererEventListener
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.audio.MediaCodecAudioRenderer
+import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
+import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
 import androidx.media3.exoplayer.video.VideoRendererEventListener
 import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.createCineflixSafeFfmpegAudioRenderer
+import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.createCineflixSafeFfmpegVideoRenderer
 import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.NextRenderersFactory
 import java.util.ArrayList
+import java.util.Locale
 
 /**
  * Custom RenderersFactory para Cineflix:
- * 1. Garantiza que el vídeo SIEMPRE use decodificación por hardware (`MediaCodec`) con fallback automático
- *    de Dolby Vision (`video/dolby-vision`) a HEVC (`video/hevc`) o AVC (`video/avc`) cuando el teléfono
- *    no dispone de decodificador Dolby Vision dedicado, y desactiva `FfmpegVideoRenderer` en ExoPlayer
- *    (`EXTENSION_RENDERER_MODE_OFF`) para evitar que perfiles 1080p/4K 10-bit caigan a CPU o provoquen
- *    crashes nativos / `IndexOutOfBoundsException`.
+ * 1. Prioriza decodificación de vídeo por hardware (`MediaCodec`) con fallback consciente de perfil
+ *    para Dolby Vision (Profile 7/8 -> HEVC, Profile 9 -> AVC, Profile 5 nunca a HEVC verde/morado)
+ *    y registra [CineflixSafeFfmpegVideoRenderer] como respaldo seguro (sanea cabeceras `avcC` únicas):
+ *    - En modo automático, vídeos <=1080p de 10-bit no soportados por el chip (ej. H.264 Hi10P) pasan
+ *      automáticamente a FFmpeg, mientras que vídeos 4K mantienen prioridad de hardware para no saturar CPU.
+ *    - En modo forzado (`isSoftwareVideoPreferred() == true`), FFmpeg se coloca primero para cualquier resolución.
  * 2. Usa [CineflixSafeFfmpegAudioRenderer] (con salida PCM 16-bit garantizada y matrices de downmix 5.1/7.1 -> estéreo
- *    en `DefaultAudioSink`) para decodificar cualquier pista `E-AC3`, `AC3`, `DTS`, `TrueHD`, `Opus`, `FLAC` o `AAC`
- *    sin depender de implementaciones `MediaCodec` defectuosas del fabricante al cambiar de idioma.
+ *    en `DefaultAudioSink` cuando el modo software está activo) para decodificar `E-AC3`, `AC3`, `DTS`, `TrueHD`, etc.
  */
 class CineflixRenderersFactory(
     context: Context,
-    private val isSoftwareAudioPreferred: () -> Boolean
+    private val isSoftwareAudioPreferred: () -> Boolean,
+    private val isSoftwareVideoPreferred: () -> Boolean = { false }
 ) : NextRenderersFactory(context) {
 
     companion object {
@@ -117,12 +123,13 @@ class CineflixRenderersFactory(
         enableFloatOutput: Boolean,
         enableAudioTrackPlaybackParams: Boolean
     ): AudioSink {
-        val mixingProcessor = createConfiguredChannelMixingProcessor()
-        return DefaultAudioSink.Builder(context)
+        val builder = DefaultAudioSink.Builder(context)
             .setEnableFloatOutput(false)
             .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
-            .setAudioProcessors(arrayOf(mixingProcessor))
-            .build()
+        if (isSoftwareAudioPreferred()) {
+            builder.setAudioProcessors(arrayOf(createConfiguredChannelMixingProcessor()))
+        }
+        return builder.build()
     }
 
     override fun buildVideoRenderers(
@@ -135,44 +142,75 @@ class CineflixRenderersFactory(
         allowedVideoJoiningTimeMs: Long,
         out: ArrayList<Renderer>
     ) {
-        // Fallback transparentemente de Dolby Vision a HEVC por hardware si el móvil no tiene
-        // decodificador Dolby Vision dedicado, evitando que ExoPlayer caiga a FfmpegVideoRenderer (CPU)
-        // o falle con ERROR_CODE_DECODER_INIT_FAILED.
-        val dvFallbackSelector = MediaCodecSelector { mimeType, requiresSecureDecoder, requiresTunnelingDecoder ->
-            val primary = mediaCodecSelector.getDecoderInfos(mimeType, requiresSecureDecoder, requiresTunnelingDecoder)
-            if (primary.isNotEmpty() || mimeType != MimeTypes.VIDEO_DOLBY_VISION) {
-                primary
-            } else {
+        // Hardware MediaCodec video renderer with profile-aware Dolby Vision fallback:
+        //  - Profile 5 (dvhe.05/dvh1.05) has no HDR10 base layer -> never route to HEVC (green/purple)
+        //  - Profile 9 (dvav/dva1) uses AVC base layer -> route to H.264
+        //  - Profile 7/8/4 or missing codecs string -> route to HEVC (then H.264)
+        // Paired with CineflixSafeFfmpegVideoRenderer as automatic <=1080p 10-bit fallback (or forced SW).
+        val videoRenderer = object : MediaCodecVideoRenderer(
+            context,
+            getCodecAdapterFactory(),
+            mediaCodecSelector,
+            allowedVideoJoiningTimeMs,
+            true,
+            eventHandler,
+            eventListener,
+            MAX_DROPPED_VIDEO_FRAME_COUNT_TO_NOTIFY
+        ) {
+            override fun getDecoderInfos(
+                mediaCodecSelector: MediaCodecSelector,
+                format: Format,
+                requiresSecureDecoder: Boolean
+            ): MutableList<MediaCodecInfo> {
+                val primary = super.getDecoderInfos(mediaCodecSelector, format, requiresSecureDecoder)
+                if (primary.isNotEmpty() || format.sampleMimeType != MimeTypes.VIDEO_DOLBY_VISION) {
+                    return primary
+                }
+                val codecs = format.codecs?.lowercase(Locale.ROOT).orEmpty()
+                if (codecs.startsWith("dvhe.05") || codecs.startsWith("dvh1.05")) {
+                    return ArrayList()
+                }
+                if (codecs.startsWith("dvav") || codecs.startsWith("dva1")) {
+                    return ArrayList(
+                        mediaCodecSelector.getDecoderInfos(
+                            MimeTypes.VIDEO_H264,
+                            requiresSecureDecoder,
+                            false
+                        )
+                    )
+                }
                 val hevcDecoders = mediaCodecSelector.getDecoderInfos(
                     MimeTypes.VIDEO_H265,
                     requiresSecureDecoder,
-                    requiresTunnelingDecoder
+                    false
                 )
-                if (hevcDecoders.isNotEmpty()) {
-                    hevcDecoders
+                return if (hevcDecoders.isNotEmpty()) {
+                    ArrayList(hevcDecoders)
                 } else {
-                    mediaCodecSelector.getDecoderInfos(
-                        MimeTypes.VIDEO_H264,
-                        requiresSecureDecoder,
-                        requiresTunnelingDecoder
+                    ArrayList(
+                        mediaCodecSelector.getDecoderInfos(
+                            MimeTypes.VIDEO_H264,
+                            requiresSecureDecoder,
+                            false
+                        )
                     )
                 }
             }
         }
-
-        // Pasamos EXTENSION_RENDERER_MODE_OFF a super.buildVideoRenderers para que NextRenderersFactory
-        // NO añada FfmpegVideoRenderer al reproductor principal (evitando bloqueos por CPU en 4K/1080p DV/HEVC
-        // y el bug de IndexOutOfBoundsException en FfmpegVideoDecoder.getExtraData).
-        super.buildVideoRenderers(
-            context,
-            DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF,
-            dvFallbackSelector,
-            true,
-            eventHandler,
-            eventListener,
-            allowedVideoJoiningTimeMs,
-            out
+        val swVideoRenderer = createCineflixSafeFfmpegVideoRenderer(
+            allowedJoiningTimeMs = allowedVideoJoiningTimeMs,
+            eventHandler = eventHandler,
+            eventListener = eventListener,
+            maxDroppedFramesToNotify = MAX_DROPPED_VIDEO_FRAME_COUNT_TO_NOTIFY,
+            isSoftwareVideoPreferred = isSoftwareVideoPreferred
         )
+        if (isSoftwareVideoPreferred()) {
+            out.add(swVideoRenderer)
+            out.add(videoRenderer)
+        } else {
+            out.add(videoRenderer)
+            out.add(swVideoRenderer)
+        }
     }
 
     override fun buildAudioRenderers(

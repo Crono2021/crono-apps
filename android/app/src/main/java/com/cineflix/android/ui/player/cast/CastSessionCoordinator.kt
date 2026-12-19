@@ -192,6 +192,7 @@ object CastSessionCoordinator {
         private set
 
     // Google Cast accurate position & wall-clock fallback tracking
+    private val positionLock = Any()
     @Volatile private var googleCastAnchorPosMs: Long = 0L
     @Volatile private var googleCastLastTickWallMs: Long = 0L
     @Volatile private var lastGoogleCastSeekAtMs: Long = 0L
@@ -200,18 +201,20 @@ object CastSessionCoordinator {
     private val rmcProgressListener = RemoteMediaClient.ProgressListener { progressMs, streamDurMs ->
         if (castMode != CastMode.GOOGLE_CAST) return@ProgressListener
         val now = System.currentTimeMillis()
-        if (streamDurMs > 0L) {
-            durationMs = streamDurMs
-        }
-        val seekSettle = lastGoogleCastSeekAtMs > 0L && (now - lastGoogleCastSeekAtMs) < 3500L
-        if (progressMs > 0L) {
-            val isStalePreSeek = seekSettle &&
-                progressMs < googleCastAnchorPosMs &&
-                (googleCastAnchorPosMs - progressMs) > 15_000L
-            if (!isStalePreSeek) {
-                currentPositionMs = progressMs
-                googleCastAnchorPosMs = progressMs
-                googleCastLastTickWallMs = now
+        synchronized(positionLock) {
+            if (streamDurMs > 0L) {
+                durationMs = streamDurMs
+            }
+            val seekSettle = lastGoogleCastSeekAtMs > 0L && (now - lastGoogleCastSeekAtMs) < 3500L
+            if (progressMs > 0L) {
+                val isStalePreSeek = seekSettle &&
+                    progressMs < googleCastAnchorPosMs &&
+                    (googleCastAnchorPosMs - progressMs) > 15_000L
+                if (!isStalePreSeek) {
+                    currentPositionMs = progressMs
+                    googleCastAnchorPosMs = progressMs
+                    googleCastLastTickWallMs = now
+                }
             }
         }
     }
@@ -575,10 +578,12 @@ object CastSessionCoordinator {
     fun notifyGoogleCastSeek(targetMs: Long) {
         val safe = targetMs.coerceAtLeast(0L)
         val now = System.currentTimeMillis()
-        currentPositionMs = safe
-        googleCastAnchorPosMs = safe
-        googleCastLastTickWallMs = now
-        lastGoogleCastSeekAtMs = now
+        synchronized(positionLock) {
+            currentPositionMs = safe
+            googleCastAnchorPosMs = safe
+            googleCastLastTickWallMs = now
+            lastGoogleCastSeekAtMs = now
+        }
         broadcastSnapshot()
     }
 
@@ -631,29 +636,31 @@ object CastSessionCoordinator {
                     isPlaying
                 }
 
-                if (approx > 0L) {
-                    val isStalePreSeek = seekSettle &&
-                        approx < googleCastAnchorPosMs &&
-                        (googleCastAnchorPosMs - approx) > 15_000L
-                    if (!isStalePreSeek) {
-                        currentPositionMs = approx
-                        googleCastAnchorPosMs = approx
-                        googleCastLastTickWallMs = now
-                    }
-                } else if (rmcPlaying && !seekSettle && googleCastLastTickWallMs > 0L) {
-                    val delta = (now - googleCastLastTickWallMs).coerceIn(0L, 3000L)
-                    if (delta > 0L) {
-                        googleCastAnchorPosMs += delta
-                        googleCastLastTickWallMs = now
-                        val dur = durationMs
-                        currentPositionMs = if (dur > 0L) {
-                            googleCastAnchorPosMs.coerceAtMost(dur)
-                        } else {
-                            googleCastAnchorPosMs
+                synchronized(positionLock) {
+                    if (approx > 0L) {
+                        val isStalePreSeek = seekSettle &&
+                            approx < googleCastAnchorPosMs &&
+                            (googleCastAnchorPosMs - approx) > 15_000L
+                        if (!isStalePreSeek) {
+                            currentPositionMs = approx
+                            googleCastAnchorPosMs = approx
+                            googleCastLastTickWallMs = now
+                        }
+                    } else if (rmcPlaying && !seekSettle && googleCastLastTickWallMs > 0L) {
+                        val delta = (now - googleCastLastTickWallMs).coerceIn(0L, 3000L)
+                        if (delta > 0L) {
+                            googleCastAnchorPosMs += delta
+                            googleCastLastTickWallMs = now
+                            val dur = durationMs
+                            currentPositionMs = if (dur > 0L) {
+                                googleCastAnchorPosMs.coerceAtMost(dur)
+                            } else {
+                                googleCastAnchorPosMs
+                            }
                         }
                     }
+                    currentPositionMs.coerceAtLeast(0L)
                 }
-                currentPositionMs.coerceAtLeast(0L)
             }
             CastMode.NONE -> currentPositionMs.coerceAtLeast(0L)
         }
@@ -863,6 +870,18 @@ object CastSessionCoordinator {
             }
         }
 
+        if (target == null) {
+            castMode = CastMode.NONE
+            activeDlnaDevice = null
+            activeCastDeviceId = null
+            activeCastTvName = ""
+            statusSubtitle = ""
+            isConnecting = false
+            isPlaying = false
+            stopBackgroundJobsAndService()
+            broadcastSnapshot()
+        }
+
         return target
     }
 
@@ -1065,24 +1084,41 @@ object CastSessionCoordinator {
                     }
                 }
 
-                // Detect natural playback completion on Chromecast / Android TV
-                if (rmc.playerState == MediaStatus.PLAYER_STATE_IDLE &&
-                    rmc.idleReason == MediaStatus.IDLE_REASON_FINISHED
-                ) {
-                    val ui = playerUiListener
-                    if (ui != null) {
-                        ui.onGoogleCastNaturalEnd()
-                    } else {
-                        stopCastingCompletely(context, markFinished = true, notifyAttachedPlayerToClose = false)
+                // Detect natural playback completion or external TV stop/error on Chromecast / Android TV
+                if (rmc.playerState == MediaStatus.PLAYER_STATE_IDLE) {
+                    when (rmc.idleReason) {
+                        MediaStatus.IDLE_REASON_FINISHED -> {
+                            consecutiveNonFinishedIdleTicks = 0
+                            val ui = playerUiListener
+                            if (ui != null) {
+                                ui.onGoogleCastNaturalEnd()
+                            } else {
+                                stopCastingCompletely(context, markFinished = true, notifyAttachedPlayerToClose = false)
+                            }
+                            return
+                        }
+                        MediaStatus.IDLE_REASON_CANCELED,
+                        MediaStatus.IDLE_REASON_INTERRUPTED,
+                        MediaStatus.IDLE_REASON_ERROR -> {
+                            if (System.currentTimeMillis() - castStartedAtWallMs > 5_000L) {
+                                consecutiveNonFinishedIdleTicks++
+                                if (consecutiveNonFinishedIdleTicks >= 3) {
+                                    Log.i(TAG, "🛑 Google Cast entered IDLE(reason=${rmc.idleReason}) — releasing cast server & cache")
+                                    consecutiveNonFinishedIdleTicks = 0
+                                    stopCastingCompletely(context, markFinished = false, notifyAttachedPlayerToClose = false)
+                                    return
+                                }
+                            }
+                        }
                     }
-                    return
+                } else {
+                    consecutiveNonFinishedIdleTicks = 0
                 }
-            } else if (!isConnecting &&
-                playerUiListener == null &&
-                System.currentTimeMillis() - castStartedAtWallMs > 8000L &&
+            } else if (((!isConnecting && playerUiListener == null && System.currentTimeMillis() - castStartedAtWallMs > 8000L) ||
+                (isConnecting && System.currentTimeMillis() - castStartedAtWallMs > 30_000L)) &&
                 session == null
             ) {
-                // Cast session ended externally (e.g. from TV remote) while PlayerActivity was closed
+                // Cast session ended externally (or stalled while connecting) — release LocalStreamServer & TDLib cache
                 stopCastingCompletely(context, markFinished = false, notifyAttachedPlayerToClose = false)
                 return
             }
@@ -1090,7 +1126,10 @@ object CastSessionCoordinator {
         broadcastSnapshot()
     }
 
+    @Volatile private var consecutiveNonFinishedIdleTicks: Int = 0
+
     private fun stopBackgroundJobsAndService() {
+        consecutiveNonFinishedIdleTicks = 0
         tickerJob?.cancel()
         tickerJob = null
         progressSyncJob?.cancel()
@@ -1128,7 +1167,14 @@ object CastSessionCoordinator {
             }
             if (optimize) {
                 engine.purgeAllStreamingCaches(idsToPurge)
-                StorageAndRamHygiene.cleanEphemeralCacheArtifacts(context.cacheDir)
+                val extDownloads = runCatching {
+                    context.getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS)
+                }.getOrNull()
+                StorageAndRamHygiene.cleanEphemeralCacheArtifacts(
+                    cacheDir = context.cacheDir,
+                    externalDownloadsDir = extDownloads,
+                    externalCacheDir = runCatching { context.externalCacheDir }.getOrNull()
+                )
             } else {
                 engine.releaseSpecificVideoFiles(idsToPurge)
             }

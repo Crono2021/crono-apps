@@ -68,25 +68,30 @@ class DlnaCastController {
         }
     }
 
-    // Generous read timeout for initial SetAVTransportURI / Play (Samsung Tizen first-time permission popup)
-    private val controlHttpClient = OkHttpClient.Builder()
+    // Shared OkHttp base pool with per-operation timeouts (released cleanly in destroy())
+    private val baseHttpClient = OkHttpClient.Builder()
         .connectTimeout(8, TimeUnit.SECONDS)
         .readTimeout(25, TimeUnit.SECONDS)
         .writeTimeout(10, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .build()
 
+    // Generous read timeout for initial SetAVTransportURI / Play (Samsung Tizen first-time permission popup)
+    private val controlHttpClient = baseHttpClient
+
     // Fast non-blocking timeout for background 1.5s position polling
-    private val pollHttpClient = OkHttpClient.Builder()
+    private val pollHttpClient = baseHttpClient.newBuilder()
         .connectTimeout(3, TimeUnit.SECONDS)
         .readTimeout(4, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(false)
         .build()
 
     // Short read timeout for RenderingControl:1 SetTransforms calls (Philips Android TV DMRs apply
     // X_Philips.com_Codepage=UTF-8 in ~2ms on the UI thread before entering a 15s JNI semaphore wait)
-    private val renderingControlHttpClient = OkHttpClient.Builder()
+    private val renderingControlHttpClient = baseHttpClient.newBuilder()
         .connectTimeout(2, TimeUnit.SECONDS)
         .readTimeout(1200, TimeUnit.MILLISECONDS)
+        .retryOnConnectionFailure(false)
         .build()
 
     @Volatile var activeDevice: DlnaDevice? = null
@@ -116,7 +121,7 @@ class DlnaCastController {
     @Volatile private var lastPositionUpdateWallMs: Long = 0L
     @Volatile private var isAwaitingInitialSeek: Boolean = false
 
-    private var pollJob: Job? = null
+    @Volatile private var pollJob: Job? = null
 
     val isActive: Boolean
         get() = activeDevice != null
@@ -259,9 +264,16 @@ class DlnaCastController {
                 effectiveFullDurationMs
             }
             val effectiveFileSizeBytes = if (isLiveTranscode) {
+                val srcBitrateBps = if (fileSizeBytes > 0L && effectiveFullDurationMs >= 10_000L) {
+                    ((fileSizeBytes.toDouble() * 8_000.0) / effectiveFullDurationMs.toDouble()).toLong()
+                } else {
+                    0L
+                }
                 com.cineflix.android.ui.player.cast.transcode.LiveTranscodeManager.computeVirtualLiveTsSizeBytes(
                     remainingDurationMs = effectiveRemainingDurationMs,
-                    is1080p = true
+                    is1080p = true,
+                    isOrsayTv = device.isLegacySamsungOrsay,
+                    sourceBitrateBps = srcBitrateBps
                 )
             } else {
                 fileSizeBytes
@@ -337,7 +349,8 @@ class DlnaCastController {
                     action = "Play",
                     soapXml = DlnaSoapBuilder.buildPlaySoap()
                 )
-                if (!retryPlay.success && sessionEpoch.get() == myEpoch) {
+                if (sessionEpoch.get() != myEpoch) return@launch
+                if (!retryPlay.success) {
                     Log.e(TAG, "❌ Play SOAP failed on ${device.friendlyName}: ${retryPlay.errorDetail}")
                     activeDevice = null
                     isCurrentSessionLiveTranscode = false
@@ -489,6 +502,8 @@ class DlnaCastController {
         listener = null
         remoteStreamActiveProvider = null
         scope.cancel()
+        runCatching { baseHttpClient.dispatcher.executorService.shutdown() }
+        runCatching { baseHttpClient.connectionPool.evictAll() }
     }
 
     private fun startPollingAndInitialSeekLoop(
@@ -516,6 +531,8 @@ class DlnaCastController {
             var initialSeekExecutedAtMs = 0L
             var hasSeenPlayingState = false
             var consecutiveStoppedBeforePlay = 0
+            var consecutiveStoppedAfterPlay = 0
+            var consecutiveUnreachableAfterPlay = 0
             var subtitleTransformSynced = isLiveTranscode || device.renderingControlUrl.isNullOrBlank()
             var subtitleTransformAttempts = 0
             var subtitleTransformLastSyncMs = 0L
@@ -555,11 +572,18 @@ class DlnaCastController {
                 if (transportState == "PLAYING") {
                     hasSeenPlayingState = true
                     consecutiveStoppedBeforePlay = 0
+                    consecutiveStoppedAfterPlay = 0
+                    consecutiveUnreachableAfterPlay = 0
                     isRemotePlaying = true
                 } else if (transportState == "PAUSED_PLAYBACK" || transportState == "PAUSED") {
                     hasSeenPlayingState = true
                     consecutiveStoppedBeforePlay = 0
+                    consecutiveStoppedAfterPlay = 0
+                    consecutiveUnreachableAfterPlay = 0
                     isRemotePlaying = false
+                } else if (transportState == "TRANSITIONING") {
+                    consecutiveStoppedAfterPlay = 0
+                    consecutiveUnreachableAfterPlay = 0
                 } else if (!hasSeenPlayingState && (transportState == "STOPPED" || transportState == "NO_MEDIA_PRESENT")) {
                     if (streamActivelyFlowing) {
                         // TV is actively pulling media bytes from LocalStreamServer while reporting STOPPED during initial buffer
@@ -817,6 +841,48 @@ class DlnaCastController {
                         listener?.onPlaybackEndedNaturally(device, maxObservedPosMs, durToReport)
                     }
                     break
+                }
+
+                // Mid-movie TV remote STOP / TV powered off detection so LocalStreamServer & TDLib cache are never leaked
+                if (hasSeenPlayingState) {
+                    if (transportState == "STOPPED" || transportState == "NO_MEDIA_PRESENT") {
+                        consecutiveUnreachableAfterPlay = 0
+                        if (streamActivelyFlowing) {
+                            consecutiveStoppedAfterPlay = 0
+                        } else {
+                            consecutiveStoppedAfterPlay++
+                            if (consecutiveStoppedAfterPlay >= 5) {
+                                Log.i(TAG, "🛑 DLNA stopped externally on ${device.friendlyName} ($transportState x$consecutiveStoppedAfterPlay) — releasing stream")
+                                activeDevice = null
+                                isRemotePlaying = false
+                                isAwaitingInitialSeek = false
+                                isCurrentSessionLiveTranscode = false
+                                currentBaseOffsetMs = 0L
+                                postToMain {
+                                    listener?.onError(device, "Reproducción detenida desde la TV")
+                                }
+                                break
+                            }
+                        }
+                    } else if (!transportRes.success) {
+                        if (streamActivelyFlowing) {
+                            consecutiveUnreachableAfterPlay = 0
+                        } else {
+                            consecutiveUnreachableAfterPlay++
+                            if (consecutiveUnreachableAfterPlay >= 8) {
+                                Log.w(TAG, "📡 DLNA TV ${device.friendlyName} unreachable x$consecutiveUnreachableAfterPlay with no active stream — releasing session")
+                                activeDevice = null
+                                isRemotePlaying = false
+                                isAwaitingInitialSeek = false
+                                isCurrentSessionLiveTranscode = false
+                                currentBaseOffsetMs = 0L
+                                postToMain {
+                                    listener?.onError(device, "Se perdió la conexión con la TV")
+                                }
+                                break
+                            }
+                        }
+                    }
                 }
             }
         }

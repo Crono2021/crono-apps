@@ -20908,12 +20908,10 @@ public class TdApi {
     /* compiled from: r8-map-id-3ecb04adb5372cce41086c50685c8d30debac27da0c76b9a483628b9c6707d44 */
     public static class TestCallBytes extends Function<TestBytes> {
         public static final int CONSTRUCTOR = -736011607;
-
-        /* renamed from: x, reason: collision with root package name */
-        public byte[] f8021x;
+        public byte[] x;
 
         public TestCallBytes(byte[] bArr) {
-            this.f8021x = bArr;
+            this.x = bArr;
         }
 
         @Override // org.drinkless.tdlib.TdApi.Function, org.drinkless.tdlib.TdApi.Object
@@ -20928,12 +20926,10 @@ public class TdApi {
     /* compiled from: r8-map-id-3ecb04adb5372cce41086c50685c8d30debac27da0c76b9a483628b9c6707d44 */
     public static class TestCallString extends Function<TestString> {
         public static final int CONSTRUCTOR = -1732818385;
-
-        /* renamed from: x, reason: collision with root package name */
-        public String f8022x;
+        public String x;
 
         public TestCallString(String str) {
-            this.f8022x = str;
+            this.x = str;
         }
 
         @Override // org.drinkless.tdlib.TdApi.Function, org.drinkless.tdlib.TdApi.Object
@@ -20948,12 +20944,10 @@ public class TdApi {
     /* compiled from: r8-map-id-3ecb04adb5372cce41086c50685c8d30debac27da0c76b9a483628b9c6707d44 */
     public static class TestCallVectorInt extends Function<TestVectorInt> {
         public static final int CONSTRUCTOR = -2137277793;
-
-        /* renamed from: x, reason: collision with root package name */
-        public int[] f8023x;
+        public int[] x;
 
         public TestCallVectorInt(int[] iArr) {
-            this.f8023x = iArr;
+            this.x = iArr;
         }
 
         @Override // org.drinkless.tdlib.TdApi.Function, org.drinkless.tdlib.TdApi.Object
@@ -20968,12 +20962,10 @@ public class TdApi {
     /* compiled from: r8-map-id-3ecb04adb5372cce41086c50685c8d30debac27da0c76b9a483628b9c6707d44 */
     public static class TestCallVectorIntObject extends Function<TestVectorIntObject> {
         public static final int CONSTRUCTOR = 1825428218;
-
-        /* renamed from: x, reason: collision with root package name */
-        public TestInt[] f8024x;
+        public TestInt[] x;
 
         public TestCallVectorIntObject(TestInt[] testIntArr) {
-            this.f8024x = testIntArr;
+            this.x = testIntArr;
         }
 
         @Override // org.drinkless.tdlib.TdApi.Function, org.drinkless.tdlib.TdApi.Object
@@ -20988,12 +20980,10 @@ public class TdApi {
     /* compiled from: r8-map-id-3ecb04adb5372cce41086c50685c8d30debac27da0c76b9a483628b9c6707d44 */
     public static class TestCallVectorString extends Function<TestVectorString> {
         public static final int CONSTRUCTOR = -408600900;
-
-        /* renamed from: x, reason: collision with root package name */
-        public String[] f8025x;
+        public String[] x;
 
         public TestCallVectorString(String[] strArr) {
-            this.f8025x = strArr;
+            this.x = strArr;
         }
 
         @Override // org.drinkless.tdlib.TdApi.Function, org.drinkless.tdlib.TdApi.Object
@@ -21008,12 +20998,10 @@ public class TdApi {
     /* compiled from: r8-map-id-3ecb04adb5372cce41086c50685c8d30debac27da0c76b9a483628b9c6707d44 */
     public static class TestCallVectorStringObject extends Function<TestVectorStringObject> {
         public static final int CONSTRUCTOR = 1527666429;
-
-        /* renamed from: x, reason: collision with root package name */
-        public TestString[] f8026x;
+        public TestString[] x;
 
         public TestCallVectorStringObject(TestString[] testStringArr) {
-            this.f8026x = testStringArr;
+            this.x = testStringArr;
         }
 
         @Override // org.drinkless.tdlib.TdApi.Function, org.drinkless.tdlib.TdApi.Object
@@ -21064,12 +21052,10 @@ public class TdApi {
     /* compiled from: r8-map-id-3ecb04adb5372cce41086c50685c8d30debac27da0c76b9a483628b9c6707d44 */
     public static class TestSquareInt extends Function<TestInt> {
         public static final int CONSTRUCTOR = -60135024;
-
-        /* renamed from: x, reason: collision with root package name */
-        public int f8027x;
+        public int x;
 
         public TestSquareInt(int i9) {
-            this.f8027x = i9;
+            this.x = i9;
         }
 
         @Override // org.drinkless.tdlib.TdApi.Function, org.drinkless.tdlib.TdApi.Object
@@ -29308,16 +29294,12 @@ public class TdApi {
     /* compiled from: r8-map-id-3ecb04adb5372cce41086c50685c8d30debac27da0c76b9a483628b9c6707d44 */
     public static class Point extends Object {
         public static final int CONSTRUCTOR = 437515705;
-
-        /* renamed from: x, reason: collision with root package name */
-        public double f8019x;
-
-        /* renamed from: y, reason: collision with root package name */
-        public double f8020y;
+        public double x;
+        public double y;
 
         public Point(double d9, double d10) {
-            this.f8019x = d9;
-            this.f8020y = d10;
+            this.x = d9;
+            this.y = d10;
         }
 
         @Override // org.drinkless.tdlib.TdApi.Object
@@ -37472,14 +37454,12 @@ public class TdApi {
         public static final int CONSTRUCTOR = 1100975515;
         public long chatId;
         public String token;
-
-        /* renamed from: x, reason: collision with root package name */
-        public long f8018x;
+        public long x;
 
         public GetStatisticalGraph(long j5, String str, long j9) {
             this.chatId = j5;
             this.token = str;
-            this.f8018x = j9;
+            this.x = j9;
         }
 
         @Override // org.drinkless.tdlib.TdApi.Function, org.drinkless.tdlib.TdApi.Object

@@ -36,7 +36,9 @@ import java.util.zip.Inflater
  */
 class MatroskaSubtitleSrtExtractor(
     private val totalLogicalSizeProvider: () -> Long,
-    private val directByteReader: (logicalOffset: Long, dst: ByteArray, dstOffset: Int, length: Int) -> Int
+    private val directByteReader: (logicalOffset: Long, dst: ByteArray, dstOffset: Int, length: Int) -> Int,
+    private val isLogicalOffsetInActivePart: ((logicalOffset: Long) -> Boolean)? = null,
+    private val partIdForLogicalOffset: ((logicalOffset: Long) -> Int)? = null
 ) {
 
     data class SrtCue(
@@ -910,6 +912,44 @@ class MatroskaSubtitleSrtExtractor(
     }
 
     /**
+     * Returns `true` only when there is at least one unextracted subtitle `<CuePoint>` at or after
+     * [positionMs] whose logical byte offset belongs to the currently active streaming part.
+     * Prevents background subtitle refresh loops from spinning when remaining cues lie in future parts.
+     */
+    fun hasUnextractedCueInActivePartAfter(
+        info: MatroskaEbmlTrackPatcher.MatroskaHeaderInfo?,
+        targetTrackNumber: Int,
+        positionMs: Long
+    ): Boolean {
+        if (targetTrackNumber <= 0) return false
+        val cues = parsedCues ?: (if (info != null) ensureCuesParsed(info) else emptyList())
+        val trackMap = cuesByTrack[targetTrackNumber]
+        val minTimeMs = (positionMs - 5_000L).coerceAtLeast(0L)
+        for (cp in cues) {
+            if (cp.timeMs < minTimeMs) continue
+            for (pos in cp.positions) {
+                if (pos.trackNumber == targetTrackNumber && pos.clusterOffset > 0L) {
+                    val approxFileOffset = if (pos.relativeOffset >= 0L) {
+                        pos.clusterOffset + 4L + pos.relativeOffset
+                    } else {
+                        pos.clusterOffset
+                    }
+                    val alignedBlock = approxFileOffset - (approxFileOffset % TDLIB_BLOCK_SIZE)
+                    if (isLogicalOffsetInActivePart != null && !isLogicalOffsetInActivePart.invoke(alignedBlock)) {
+                        continue
+                    }
+                    val isExtracted = extractedAlignedBlocks.contains(alignedBlock) ||
+                        (trackMap != null && trackMap.containsKey(cp.timeMs))
+                    if (!isExtracted) {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    /**
      * Gently harvests the next [maxBatches] unextracted `<Cues>` subtitle blocks starting at or after
      * [fromPositionMs]. Called by `LocalStreamServer` when the 16 MB Read-Ahead Video Prefetcher is full
      * so 100% of the movie's subtitles are progressively pre-cached into RAM without competing with video I/O.
@@ -947,6 +987,9 @@ class MatroskaSubtitleSrtExtractor(
                         pos.clusterOffset
                     }
                     val alignedBlock = approxFileOffset - (approxFileOffset % TDLIB_BLOCK_SIZE)
+                    if (isLogicalOffsetInActivePart != null && !isLogicalOffsetInActivePart.invoke(alignedBlock)) {
+                        continue
+                    }
                     if (!extractedAlignedBlocks.contains(alignedBlock) &&
                         (trackMap == null || !trackMap.containsKey(cp.timeMs))
                     ) {
@@ -971,7 +1014,8 @@ class MatroskaSubtitleSrtExtractor(
                 else p.clusterOffset + TDLIB_BLOCK_SIZE
             }
             val readLen = if (maxEntryEndApprox > alignedOffset + TDLIB_BLOCK_SIZE &&
-                alignedOffset + 2 * TDLIB_BLOCK_SIZE <= totalSize
+                alignedOffset + 2 * TDLIB_BLOCK_SIZE <= totalSize &&
+                (isLogicalOffsetInActivePart == null || isLogicalOffsetInActivePart.invoke(alignedOffset + TDLIB_BLOCK_SIZE))
             ) {
                 (2 * TDLIB_BLOCK_SIZE).toInt()
             } else {
@@ -1189,6 +1233,26 @@ class MatroskaSubtitleSrtExtractor(
             val maxBlocksToRead = 140
             val scaleNs = info.timestampScaleNs.coerceAtLeast(1L)
             val blockEntriesList = blockMap.entries.toList()
+            val anchorPartId: Int = if (partIdForLogicalOffset != null && blockEntriesList.isNotEmpty()) {
+                val atOrAfterStartKey = blockEntriesList.firstOrNull { (off, entries) ->
+                    (isLogicalOffsetInActivePart == null || isLogicalOffsetInActivePart.invoke(off)) &&
+                        entries.any { (cp, _) -> cp.timeMs >= startPositionMs }
+                }?.key ?: blockEntriesList.firstOrNull { (off, _) ->
+                    isLogicalOffsetInActivePart == null || isLogicalOffsetInActivePart.invoke(off)
+                }?.key
+                if (atOrAfterStartKey != null) partIdForLogicalOffset.invoke(atOrAfterStartKey) else -1
+            } else {
+                -1
+            }
+            fun isOffsetAllowedForThisExtraction(logicalOff: Long): Boolean {
+                if (isLogicalOffsetInActivePart != null && !isLogicalOffsetInActivePart.invoke(logicalOff)) {
+                    return false
+                }
+                if (anchorPartId > 0 && partIdForLogicalOffset != null) {
+                    return partIdForLogicalOffset.invoke(logicalOff) == anchorPartId
+                }
+                return true
+            }
             var idx = 0
 
             while (idx < blockEntriesList.size) {
@@ -1199,6 +1263,10 @@ class MatroskaSubtitleSrtExtractor(
                 }
                 val firstBlockOffset = blockEntriesList[idx].key
                 val firstEntries = blockEntriesList[idx].value
+                if (!isOffsetAllowedForThisExtraction(firstBlockOffset)) {
+                    idx++
+                    continue
+                }
 
                 // Check if all cues in this block were already harvested
                 val trackMap = cuesByTrack[targetTrackNumber]
@@ -1210,14 +1278,16 @@ class MatroskaSubtitleSrtExtractor(
                     continue
                 }
 
-                // Coalesce up to 3 contiguous 128 KB blocks (384 KB) into a single TDLib read call
+                // Coalesce up to 3 contiguous 128 KB blocks (384 KB) into a single TDLib read call within the same part
                 val coalescedEntries = ArrayList<Pair<MatroskaCuePoint, MatroskaCueTrackPos>>(firstEntries.size * 2)
                 coalescedEntries.addAll(firstEntries)
                 var lastBlockOffset = firstBlockOffset
                 var coalescedCount = 1
                 while (idx + coalescedCount < blockEntriesList.size && coalescedCount < 3) {
                     val nextBlockOffset = blockEntriesList[idx + coalescedCount].key
-                    if (nextBlockOffset == lastBlockOffset + TDLIB_BLOCK_SIZE) {
+                    if (nextBlockOffset == lastBlockOffset + TDLIB_BLOCK_SIZE &&
+                        isOffsetAllowedForThisExtraction(nextBlockOffset)
+                    ) {
                         coalescedEntries.addAll(blockEntriesList[idx + coalescedCount].value)
                         lastBlockOffset = nextBlockOffset
                         coalescedCount++
@@ -1232,7 +1302,8 @@ class MatroskaSubtitleSrtExtractor(
                 }
                 val baseSpan = (lastBlockOffset - firstBlockOffset) + TDLIB_BLOCK_SIZE
                 val readLen = if (maxEntryEndApprox > firstBlockOffset + baseSpan &&
-                    firstBlockOffset + baseSpan + TDLIB_BLOCK_SIZE <= totalSize
+                    firstBlockOffset + baseSpan + TDLIB_BLOCK_SIZE <= totalSize &&
+                    isOffsetAllowedForThisExtraction(firstBlockOffset + baseSpan)
                 ) {
                     (baseSpan + TDLIB_BLOCK_SIZE).toInt()
                 } else {
@@ -1301,6 +1372,8 @@ class MatroskaSubtitleSrtExtractor(
 
         val startClusterOffset = resolveStartClusterOffsetForTime(info, cues, startPositionMs)
         if (startClusterOffset <= 0L || startClusterOffset >= totalSize) return
+        if (isLogicalOffsetInActivePart != null && !isLogicalOffsetInActivePart.invoke(startClusterOffset)) return
+        val seqPartId = partIdForLogicalOffset?.invoke(startClusterOffset) ?: -1
 
         val chunkSize = 512 * 1024 // 512 KB sequential reads
         val minGuaranteedBytes = 2L * 1024L * 1024L
@@ -1311,7 +1384,9 @@ class MatroskaSubtitleSrtExtractor(
 
         while (curOffset < totalSize &&
             scannedBytes < maxSequentialBytes &&
-            (scannedBytes < minGuaranteedBytes || System.currentTimeMillis() < deadlineMs)
+            (scannedBytes < minGuaranteedBytes || System.currentTimeMillis() < deadlineMs) &&
+            (isLogicalOffsetInActivePart == null || isLogicalOffsetInActivePart.invoke(curOffset)) &&
+            (seqPartId <= 0 || partIdForLogicalOffset == null || partIdForLogicalOffset.invoke(curOffset) == seqPartId)
         ) {
             val toRead = minOf(chunkSize.toLong(), totalSize - curOffset).toInt()
             if (toRead <= 16) break

@@ -27,9 +27,12 @@ object ErrorLogCollector {
     private const val TAG = "ErrorLogCollector"
     private val memoryLogRing = ConcurrentLinkedQueue<String>()
     private const val MAX_RING_SIZE = 300
+    private val ringTimeFormat = object : ThreadLocal<SimpleDateFormat>() {
+        override fun initialValue(): SimpleDateFormat = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
+    }
 
     fun log(tag: String, message: String) {
-        val timestamp = SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(Date())
+        val timestamp = ringTimeFormat.get()?.format(Date()) ?: ""
         val line = "[$timestamp][$tag] $message"
         memoryLogRing.add(line)
         while (memoryLogRing.size > MAX_RING_SIZE) {
@@ -129,9 +132,10 @@ object ErrorLogCollector {
 
         // 6. Logcat del proceso (últimas 350 líneas)
         sb.appendLine("--- LOGCAT DEL PROCESO ---")
+        var process: Process? = null
         try {
             val pid = android.os.Process.myPid()
-            val process = Runtime.getRuntime().exec(arrayOf("logcat", "-d", "-v", "time", "-t", "350"))
+            process = Runtime.getRuntime().exec(arrayOf("logcat", "-d", "-v", "time", "-t", "350"))
             BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
                 var line: String?
                 while (reader.readLine().also { line = it } != null) {
@@ -144,6 +148,8 @@ object ErrorLogCollector {
             }
         } catch (e: Exception) {
             sb.appendLine("No se pudo capturar logcat: ${e.message}")
+        } finally {
+            runCatching { process?.destroy() }
         }
         sb.appendLine()
         sb.appendLine("================ FIN DEL INFORME ================")
@@ -164,52 +170,62 @@ object ErrorLogCollector {
         throwable: Throwable? = null,
         onComplete: ((Boolean, String?) -> Unit)? = null
     ) {
-        val file = generateReportFile(context, reason, extraInfo, throwable)
-        val reportContent = runCatching { file.readText() }.getOrDefault("")
-        val title = extraInfo["title"] ?: "Desconocido"
-        val position = extraInfo["position"] ?: "N/A"
-        val model = "${Build.MANUFACTURER} ${Build.MODEL}"
-        val pkgInfo = runCatching { context.packageManager.getPackageInfo(context.packageName, 0) }.getOrNull()
-        val vName = pkgInfo?.versionName ?: "1.5.0"
-        val vCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            (pkgInfo?.longVersionCode ?: 69L).toInt()
-        } else {
-            @Suppress("DEPRECATION")
-            pkgInfo?.versionCode ?: 69
-        }
-
-        val caption = "🚨 Reporte de Error Cineflix ($vName b$vCode)\n" +
-                "📱 Dispositivo: $model\n" +
-                "🎬 Título: $title\n" +
-                "⏱ Minuto: $position\n" +
-                "⚠️ Error: $reason"
-
-        // 1. Guaranteed HTTPS backup upload directly to Cineflix backend
+        val appCtx = context.applicationContext
+        val extraCopy = LinkedHashMap(extraInfo)
         StorageAndRamHygiene.launchBackgroundHygiene {
-            uploadReportToBackendHttps(
-                reason = reason,
-                device = model,
-                appVersion = vName,
-                versionCode = vCode,
-                extraInfo = extraInfo,
-                reportText = reportContent
-            )
-        }
-
-        // 2. Send to user's @videoclubpacobot chat via TDLib (do NOT delete `file` immediately:
-        //    TdApi.SendMessage queues InputFileLocal asynchronously on TDLib's upload worker!)
-        val engine = TelegramEngine.getInstance(context)
-        engine.sendLogDocumentToBot(file, caption) { success, errorMsg ->
-            if (success) {
-                Log.i(TAG, "Reporte de error enviado con éxito al bot")
+            val file = try {
+                generateReportFile(appCtx, reason, extraCopy, throwable)
+            } catch (e: Throwable) {
+                Log.e(TAG, "Error generando informe de diagnóstico: ${e.message}", e)
+                onComplete?.invoke(false, e.message)
+                return@launchBackgroundHygiene
+            }
+            val reportContent = runCatching { file.readText() }.getOrDefault("")
+            val title = extraCopy["title"] ?: "Desconocido"
+            val position = extraCopy["position"] ?: "N/A"
+            val model = "${Build.MANUFACTURER} ${Build.MODEL}"
+            val pkgInfo = runCatching { appCtx.packageManager.getPackageInfo(appCtx.packageName, 0) }.getOrNull()
+            val vName = pkgInfo?.versionName ?: "1.5.1"
+            val vCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                (pkgInfo?.longVersionCode ?: 75L).toInt()
             } else {
-                Log.e(TAG, "Fallo al enviar reporte al bot: $errorMsg")
+                @Suppress("DEPRECATION")
+                pkgInfo?.versionCode ?: 75
             }
+
+            val caption = "🚨 Reporte de Error Cineflix ($vName b$vCode)\n" +
+                    "📱 Dispositivo: $model\n" +
+                    "🎬 Título: $title\n" +
+                    "⏱ Minuto: $position\n" +
+                    "⚠️ Error: $reason"
+
+            // 1. Guaranteed HTTPS backup upload directly to Cineflix backend
             StorageAndRamHygiene.launchBackgroundHygiene {
-                kotlinx.coroutines.delay(180_000L)
-                runCatching { if (file.exists()) file.delete() }
+                uploadReportToBackendHttps(
+                    reason = reason,
+                    device = model,
+                    appVersion = vName,
+                    versionCode = vCode,
+                    extraInfo = extraCopy,
+                    reportText = reportContent
+                )
             }
-            onComplete?.invoke(success, errorMsg)
+
+            // 2. Send to user's @videoclubpacobot chat via TDLib (do NOT delete `file` immediately:
+            //    TdApi.SendMessage queues InputFileLocal asynchronously on TDLib's upload worker!)
+            val engine = TelegramEngine.getInstance(appCtx)
+            engine.sendLogDocumentToBot(file, caption) { success, errorMsg ->
+                if (success) {
+                    Log.i(TAG, "Reporte de error enviado con éxito al bot")
+                } else {
+                    Log.e(TAG, "Fallo al enviar reporte al bot: $errorMsg")
+                }
+                StorageAndRamHygiene.launchBackgroundHygiene {
+                    kotlinx.coroutines.delay(180_000L)
+                    runCatching { if (file.exists()) file.delete() }
+                }
+                onComplete?.invoke(success, errorMsg)
+            }
         }
     }
 
